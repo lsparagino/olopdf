@@ -2,7 +2,7 @@
 // These are window.require() calls — Vite is configured to externalize 'electron' so they
 // resolve to the Node runtime's electron module at runtime rather than being bundled.
 
-import type { IpcRenderer } from 'electron'
+import type { IpcRenderer, WebUtils } from 'electron'
 
 interface ElectronShellLike {
   openExternal(url: string): Promise<void>
@@ -11,6 +11,7 @@ interface ElectronShellLike {
 interface ElectronModule {
   ipcRenderer: IpcRenderer
   shell: ElectronShellLike
+  webUtils: WebUtils
 }
 
 function electron(): ElectronModule {
@@ -31,6 +32,10 @@ export function openExternal(url: string): void {
   } catch {
     /* ignore */
   }
+}
+
+export function pathForFile(file: File): string {
+  return electron().webUtils.getPathForFile(file)
 }
 
 interface NodeFsPromises {

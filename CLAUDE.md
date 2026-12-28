@@ -92,7 +92,7 @@ Prefer the store for shared state, composables for shared behavior, events only 
 
 ### Two PDF libraries, two purposes
 
-- **pdf.js (`pdfjs-dist/legacy/build/pdf.js`)** — rendering only (canvas + text extraction). Wrapped by `composables/usePdfEngine.ts`. Worker is loaded by reading `pdf.worker.js` from `node_modules` with `fs.readFileSync` and wrapping it as a `Blob` URL — this works in dev (Vite externalizes both `fs` and `pdfjs-dist`, so `require.resolve` runs against Node's resolver) and in the packaged asar. Don't replace it with a path-based `workerSrc`; that breaks under asar.
+- **pdf.js (`pdfjs-dist/legacy/build/pdf.js`)** — rendering only (canvas + text extraction). Wrapped by `composables/usePdfEngine.ts`. Worker is loaded by reading `pdf.worker.js` from `node_modules` with `fs.readFileSync` and wrapping its bytes (not a decoded string, which crashes the packaged renderer in Electron 45) as a `Blob` URL — this works in dev (Vite externalizes both `fs` and `pdfjs-dist`, so `require.resolve` runs against Node's resolver) and in the packaged asar. Don't replace it with a path-based `workerSrc`; that breaks under asar.
   **Always open documents with `openPdfjsDocument()`** and release them with `releasePdfjsDocument()`; never call `getDocument` directly. It sets `isEvalSupported: false`, which closes CVE-2024-4367: pdf.js 3.x compiles strings from the PDF's fonts into JavaScript, and with `nodeIntegration` on that means a crafted PDF runs with full access to the computer. The CSP in `index.html` (no `unsafe-eval`, no inline scripts) is the second barrier. Don't loosen either.
 - **pdf-lib** — all editing (page reordering/deletion, merging, drawing text, building the outline). Used only at save time, never during preview. Load user-supplied bytes with `loadPdfDocument()` from `utils/pdfEncryption.ts`, never `PDFDocument.load()` directly: pdf-lib can't decrypt, and owner-locked PDFs (empty user password) are common. Its `ignoreEncryption` option is not a fix — copied pages come out blank. Password-protected files throw `PdfPasswordError`.
 
@@ -187,7 +187,7 @@ Persisted to `app.getPath('userData')/recents.json` via three IPC handlers (`rec
 
 ### Look and theme
 
-Flat neutral surfaces, one accent (the icon's violet) reserved for the primary action, the selection and focus. Light and dark follow Windows through `prefers-color-scheme`; both sets of tokens are in `src/assets/main.css` and every text pair holds 4.5:1. Marks drawn on a page use the `paper-*`/`diff-*` tokens, which don't change with the theme because the page doesn't. Icons come from `@lucide/vue`. Electron 28 is Chromium 120: no `light-dark()`, and `::backdrop` can't read custom properties.
+Flat neutral surfaces, one accent (the icon's violet) reserved for the primary action, the selection and focus. Light and dark follow Windows through `prefers-color-scheme`; both sets of tokens are in `src/assets/main.css` and every text pair holds 4.5:1. Marks drawn on a page use the `paper-*`/`diff-*` tokens, which don't change with the theme because the page doesn't. Icons come from `@lucide/vue`.
 
 ### Window chrome and the three-layer zoom defense
 

@@ -2,7 +2,7 @@
 
 A modern, portable PDF editor for Windows. NSIS one-click installer with auto-updates, plus a single-file portable `.exe` for USB use.
 
-![Tech](https://img.shields.io/badge/Electron-28-47848F?logo=electron&logoColor=white)
+![Tech](https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 ## Features
@@ -68,7 +68,7 @@ Visit `https://github.com/lsparagino/olopdf/releases`, review the draft, and cli
 
 ## Tech
 
-- **Electron 28** — frameless window, custom chrome
+- **Electron 45** — frameless window, custom chrome
 - **Vue 3 + TypeScript + Tailwind v4** — renderer
 - **pdf.js (legacy CJS build)** — page rendering and text extraction
 - **pdf-lib** — page reordering/merging, text injection, hand-built PDF outlines

@@ -2,7 +2,7 @@
 // Welcome screen: open/merge buttons, drag-drop, recents, curator link, version.
 const path = require('path');
 const fs = require('fs');
-const { ipcRenderer, shell } = require('electron');
+const { ipcRenderer, shell, webUtils } = require('electron');
 const { $, toast, showLoading, hideLoading, showScreen, onScreenChange } = require('./dom');
 const { state, config } = require('./state');
 const { arrayBufferFromBuffer, readFileAsArrayBuffer } = require('./util');
@@ -48,11 +48,11 @@ dropZone.addEventListener('drop', async (e) => {
   const files = Array.from(e.dataTransfer.files).filter(f => f.name.toLowerCase().endsWith('.pdf'));
   if (files.length === 0) return;
   if (files.length === 1) {
-    await openPdfFromPath(files[0].path);
+    await openPdfFromPath(webUtils.getPathForFile(files[0]));
   } else {
     state.mergeFiles = [];
     for (const f of files) {
-      state.mergeFiles.push({ name: f.name, bytes: await readFileAsArrayBuffer(f.path) });
+      state.mergeFiles.push({ name: f.name, bytes: await readFileAsArrayBuffer(webUtils.getPathForFile(f)) });
     }
     require('./merge').renderMergeList();
     showScreen('merge');

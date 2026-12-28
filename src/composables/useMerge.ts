@@ -22,10 +22,6 @@ interface SaveDialogResult {
   filePath?: string
 }
 
-interface FileWithPath extends File {
-  path: string
-}
-
 export interface MergeSource {
   name: string
   path: string
@@ -45,7 +41,7 @@ let activeCheck: ActiveCheck | null = null
 
 // Drops anything that isn't a .pdf, and says so: a silently ignored drop (a
 // folder, a file with another extension) looks exactly like a broken app.
-export function keepPdfFiles<T extends File>(files: Iterable<T>): T[] {
+export function keepPdfFiles<T extends { name: string }>(files: Iterable<T>): T[] {
   const all = Array.from(files)
   const pdfs = all.filter((f) => f.name.toLowerCase().endsWith('.pdf'))
   const skipped = all.filter((f) => !pdfs.includes(f)).map((f) => f.name)
@@ -54,9 +50,8 @@ export function keepPdfFiles<T extends File>(files: Iterable<T>): T[] {
   return pdfs
 }
 
-export async function appendFilesFromDrop(files: FileList | File[]): Promise<void> {
-  const pdfs = keepPdfFiles(Array.from(files) as FileWithPath[])
-  await addMergeFiles(pdfs.map((f) => ({ name: f.name, path: f.path })))
+export async function appendFilesFromDrop(files: MergeSource[]): Promise<void> {
+  await addMergeFiles(keepPdfFiles(files))
 }
 
 export async function pickAndAppendFiles(): Promise<void> {

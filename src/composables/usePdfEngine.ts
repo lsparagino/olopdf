@@ -64,7 +64,9 @@ function setupWorker(lib: PdfjsLib) {
     const req = getElectronRequire()
     const fs = req('fs') as typeof import('fs')
     const workerPath = req.resolve('pdfjs-dist/legacy/build/pdf.worker.js')
-    const code = fs.readFileSync(workerPath, 'utf-8')
+    // Bytes, not text: in Electron 45 a Blob made from a string this large that Node
+    // read out of the asar crashes the renderer. Only the packaged app shows it.
+    const code = new Uint8Array(fs.readFileSync(workerPath))
     const blob = new Blob([code], { type: 'application/javascript' })
     lib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(blob)
   } catch (e) {

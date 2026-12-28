@@ -15,6 +15,7 @@
   --color-active: #e0e0e6;
   --color-line: #dcdce1;
   --color-line-strong: #85858f;
+  --color-scrim: rgb(0 0 0 / 0.4);
 
   --color-fg: #1b1b1f;
   --color-fg-dim: #4b4b55;
@@ -196,10 +197,8 @@ body.system-cursors {
   -webkit-app-region: drag;
 }
 
-/* A literal, not a token: ::backdrop only sees custom properties from Chromium
- * 122 on, and Electron 28 ships 120, where var() here leaves it transparent. */
 dialog::backdrop {
-  background: rgb(0 0 0 / 0.4);
+  background: var(--color-scrim);
 }
 
 /* Text input shared by dialogs, the find bar and inline renaming. */

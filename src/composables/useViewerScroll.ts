@@ -54,7 +54,7 @@ export interface ScrollAnchor {
 // Half of CANVAS_PADDING: the padding is expressed as a total (both sides) for
 // the fit maths, but the flow needs the one-sided value for scroll offsets.
 const EDGE_PAD = PDF_CONFIG.CANVAS_PADDING / 2
-const SCROLLEND_FALLBACK_MS = 600
+const SCROLL_IDLE_MS = 600
 // Where down the viewport the "page you are reading" line sits.
 const READING_LINE_RATIO = 0.33
 
@@ -68,8 +68,7 @@ const fitAnchorPage = ref(0)
 // Set while a programmatic (smooth) scroll is in flight so the scroll handler
 // doesn't fight it — otherwise "go to page 40" would keep re-deriving
 // currentPage from the pages flying past and the sidebar would strobe.
-let suppressScrollSync = false
-let suppressTimer: ReturnType<typeof setTimeout> | null = null
+let endProgrammaticScroll: (() => void) | null = null
 
 let rowsRef: ComputedRef<ViewerRow[]> | null = null
 let geomRef: ComputedRef<RowGeom[]> | null = null
@@ -187,11 +186,7 @@ export function resetViewerScroll(): void {
   containerWidth.value = 0
   containerHeight.value = 0
   fitAnchorPage.value = 0
-  suppressScrollSync = false
-  if (suppressTimer) {
-    clearTimeout(suppressTimer)
-    suppressTimer = null
-  }
+  endProgrammaticScroll?.()
 }
 
 export function useViewerScroll() {
@@ -265,24 +260,35 @@ export function refreshRenderRange(): void {
 }
 
 function beginProgrammaticScroll(): void {
-  suppressScrollSync = true
-  if (suppressTimer) clearTimeout(suppressTimer)
+  endProgrammaticScroll?.()
   const wrap = useEditorRefs().canvasWrap.value
+  if (!wrap) return
+  const listening = new AbortController()
+  const { signal } = listening
+  let idleTimer: ReturnType<typeof setTimeout>
   function end() {
-    suppressScrollSync = false
-    if (suppressTimer) clearTimeout(suppressTimer)
-    suppressTimer = null
-    wrap?.removeEventListener('scrollend', end)
+    clearTimeout(idleTimer)
+    listening.abort()
+    endProgrammaticScroll = null
   }
-  // scrollend is the accurate signal (Chromium 114+); the timer is the safety net
-  // for the case where the target offset equals the current one and no scroll —
-  // and therefore no scrollend — ever fires.
-  wrap?.addEventListener('scrollend', end, { once: true })
-  suppressTimer = setTimeout(end, SCROLLEND_FALLBACK_MS)
+  function restartIdleTimer() {
+    clearTimeout(idleTimer)
+    idleTimer = setTimeout(end, SCROLL_IDLE_MS)
+  }
+  endProgrammaticScroll = end
+  wrap.addEventListener('scrollend', end, { signal })
+  // The timer covers a target equal to the current offset, where no scroll and so
+  // no scrollend ever happens. It has to count from the last movement: how long a
+  // smooth scroll takes is up to Chromium, and has gone from 0.7s to 1.5s before.
+  wrap.addEventListener('scroll', restartIdleTimer, { signal })
+  // The user taking over makes the readout theirs again at once.
+  wrap.addEventListener('wheel', end, { signal, passive: true })
+  wrap.addEventListener('pointerdown', end, { signal })
+  restartIdleTimer()
 }
 
 export function isScrollSyncSuppressed(): boolean {
-  return suppressScrollSync
+  return endProgrammaticScroll !== null
 }
 
 export function scrollToPage(uiIdx: number, behavior: ScrollBehavior = 'smooth'): void {

@@ -4,7 +4,7 @@
 //   - Text only (default): LCS over text items → grouped hunks
 //   - Visual: tile-based pixel SAD → merged rectangles
 const path = require('path');
-const { ipcRenderer } = require('electron');
+const { ipcRenderer, webUtils } = require('electron');
 const { $, toast, showLoading, hideLoading, showScreen } = require('./dom');
 const { state, config } = require('./state');
 const { readFileAsArrayBuffer } = require('./util');
@@ -162,7 +162,7 @@ function setupPaneDropZone(side, wrap) {
     const file = e.dataTransfer && e.dataTransfer.files && Array.from(e.dataTransfer.files)
       .find(f => f.name.toLowerCase().endsWith('.pdf'));
     if (!file) return;
-    await loadPdfForSide(side, file.path);
+    await loadPdfForSide(side, webUtils.getPathForFile(file));
   });
 }
 

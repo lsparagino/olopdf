@@ -30,7 +30,6 @@ if (process.env.ELECTRON_DISABLE_GPU === '1' || fsSync.existsSync(gpuFlagFile)) 
   app.disableHardwareAcceleration();
 }
 
-app.on('gpu-process-crashed', (_e, killed) => log('gpu-process-crashed killed=', killed));
 app.on('child-process-gone', (_e, details) => log('child-process-gone', details));
 
 let mainWindow;
@@ -82,8 +81,8 @@ function createWindow() {
   mainWindow.webContents.on('render-process-gone', (_e, details) => log('render-process-gone', details));
   mainWindow.webContents.on('unresponsive', () => log('renderer unresponsive'));
   mainWindow.webContents.on('preload-error', (_e, p, err) => log('preload-error', p, err));
-  mainWindow.webContents.on('console-message', (_e, level, message, line, sourceId) => {
-    if (level >= 2) log('renderer console', level, message, sourceId + ':' + line);
+  mainWindow.webContents.on('console-message', ({ level, message, lineNumber, sourceId }) => {
+    if (level === 'warning' || level === 'error') log('renderer console', level, message, sourceId + ':' + lineNumber);
   });
 
   const devUrl = process.env.VITE_DEV_SERVER_URL;
@@ -152,7 +151,23 @@ app.whenReady().then(() => {
 }).catch(err => log('whenReady failed', err));
 app.on('window-all-closed', () => app.quit());
 
-ipcMain.handle('dialog:open', async (_e, opts) => dialog.showOpenDialog(mainWindow, opts));
+// Without a defaultPath, Electron opens every file dialog in Downloads instead of
+// letting Windows return to the folder used last.
+let lastOpenFolder = null;
+async function openDialogFolder() {
+  if (!lastOpenFolder) {
+    const [newest] = await readRecents();
+    if (newest) lastOpenFolder = path.dirname(newest);
+  }
+  // A folder that's gone would end up as text in the dialog's file name box.
+  const exists = lastOpenFolder && await fs.stat(lastOpenFolder).then(s => s.isDirectory(), () => false);
+  return exists ? lastOpenFolder : undefined;
+}
+ipcMain.handle('dialog:open', async (_e, opts) => {
+  const result = await dialog.showOpenDialog(mainWindow, { defaultPath: await openDialogFolder(), ...opts });
+  if (!result.canceled && result.filePaths.length > 0) lastOpenFolder = path.dirname(result.filePaths[0]);
+  return result;
+});
 ipcMain.handle('dialog:save', async (_e, opts) => dialog.showSaveDialog(mainWindow, opts));
 ipcMain.handle('fs:readFile', async (_e, p) => {
   const buf = await fs.readFile(p);

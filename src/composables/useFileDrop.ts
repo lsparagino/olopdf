@@ -1,7 +1,8 @@
 import { ref } from 'vue'
+import { pathForFile } from '@/utils/electron'
 
-// Electron adds the path on disk to dropped files.
-export interface DroppedFile extends File {
+export interface DroppedFile {
+  name: string
   path: string
 }
 
@@ -40,7 +41,7 @@ export function useFileDrop(onFiles: (files: DroppedFile[]) => void) {
       e.stopPropagation()
       depth = 0
       isOver.value = false
-      onFiles(Array.from(e.dataTransfer?.files ?? []) as DroppedFile[])
+      onFiles(Array.from(e.dataTransfer?.files ?? [], (file) => ({ name: file.name, path: pathForFile(file) })))
     },
   }
 

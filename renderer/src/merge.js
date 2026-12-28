@@ -2,7 +2,7 @@
 // Merge mode: drag-and-drop list of PDFs, drag-reorder, then output a merged PDF.
 const path = require('path');
 const fs = require('fs');
-const { ipcRenderer } = require('electron');
+const { ipcRenderer, webUtils } = require('electron');
 const { PDFDocument } = require('pdf-lib');
 const { $, toast, showLoading, hideLoading, showScreen } = require('./dom');
 const { state } = require('./state');
@@ -29,7 +29,7 @@ mergeBody.addEventListener('drop', async (e) => {
     ? Array.from(e.dataTransfer.files).filter(f => f.name.toLowerCase().endsWith('.pdf'))
     : [];
   for (const f of files) {
-    const buf = await fs.promises.readFile(f.path);
+    const buf = await fs.promises.readFile(webUtils.getPathForFile(f));
     state.mergeFiles.push({ name: f.name, bytes: arrayBufferFromBuffer(buf) });
   }
   if (files.length) renderMergeList();

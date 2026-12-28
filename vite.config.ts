@@ -35,7 +35,7 @@ export default defineConfig({
   build: {
     outDir: 'dist-renderer',
     emptyOutDir: true,
-    target: 'chrome120',
+    target: 'chrome156',
   },
   server: {
     port: 5173,

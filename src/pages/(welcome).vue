@@ -38,7 +38,7 @@ async function onFiles(dropped: DroppedFile[]) {
   }
   resetMergeFiles()
   await router.push({ name: 'merge' })
-  await addMergeFiles(files.map((f) => ({ name: f.name, path: f.path })))
+  await addMergeFiles(files)
 }
 
 function onTool(tool: Tool) {

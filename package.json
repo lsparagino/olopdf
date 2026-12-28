@@ -1,6 +1,6 @@
 {
   "name": "olopdf",
-  "version": "1.0.17",
+  "version": "1.0.18",
   "description": "OloPDF — modern, portable PDF editor powered by Olopad",
   "main": "main.js",
   "author": {

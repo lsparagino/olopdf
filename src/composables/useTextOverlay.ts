@@ -1,103 +1,124 @@
 // Text overlay: renders placed text + repeat-text annotations imperatively into each
-// page's overlay div, plus the inline contenteditable editor and its floating toolbar.
+// page's overlay div, plus the inline contenteditable editor. Its formatting controls
+// are a normal component (EditorTextBar.vue) driven by the `editing` state below.
 //
 // Why imperative: each annotation needs precise pixel positioning that scales with
 // pdf.zoom, plus drag-to-move with mouse listeners on document. Wrapping each in a Vue
-// component adds a layer of reactivity churn for no benefit — the legacy DOM approach
-// is the right tool here. We DO source the data from the Pinia store, so the rest of
-// the app stays reactive.
+// component adds a layer of reactivity churn for no benefit. We DO source the data
+// from the Pinia store, so the rest of the app stays reactive.
 //
 // The continuous viewer has one overlay per page rather than one for "the current
 // page", so every function here takes the page it is acting on. Only pages that are
 // currently painted get an overlay built; repeat texts are drawn onto each of them.
 
+import { shallowRef } from 'vue'
 import { PDF_CONFIG, usePdfStore, type TextAnnotation } from '@/stores/pdf'
+import { offerUndo, recordEdit } from '@/composables/useEditHistory'
 import { useEditorRefs } from '@/composables/useEditorRefs'
 import {
   pageElsAt,
   pageElsAtPoint,
+  pageElsForOrig,
   renderedPageEls,
   type PageEls,
 } from '@/composables/usePageElements'
 import { pageSize } from '@/composables/usePageMetrics'
-import { toast } from '@/composables/useToast'
 import {
-  cssFontFamily,
-  forwardTransform,
-  inverseDelta,
-  inverseTransform,
-  unrotatedDims,
-  type FontFamily,
-} from '@/utils/pdf'
+  movePlacement,
+  placementFromView,
+  TEXT_LINE_HEIGHT,
+  viewPlacement,
+  type PageGeometry,
+} from '@/utils/annotationGeometry'
+import { cssFontFamily, unrotatedDims, type FontFamily } from '@/utils/pdf'
 
-const FONTS: FontFamily[] = ['helvetica', 'times', 'courier']
+export interface TextStyleOptions {
+  font: FontFamily
+  size: number
+  color: string
+  bold: boolean
+  italic: boolean
+  underline: boolean
+}
 
-export const DEFAULT_TEXT_OPTS = {
-  text: '',
-  font: 'helvetica' as FontFamily,
+export interface EditingState {
+  // A working copy. The annotation in the store changes only when the edit is
+  // committed, so cancelling needs nothing put back.
+  draft: TextAnnotation
+  isRepeat: boolean
+  isNew: boolean
+}
+
+interface ActiveEditor extends EditingState {
+  el: HTMLDivElement
+  // Null for a new text.
+  source: TextAnnotation | null
+  sourceIsRepeat: boolean
+  // The page the editor sits on, by original index: UI positions shift when pages
+  // are moved or deleted while the editor is open.
+  origIdx: number
+}
+
+export const TEXT_SIZE_MIN = 6
+export const TEXT_SIZE_MAX = 200
+const NUDGE = 1
+const NUDGE_LARGE = 10
+
+// The next new text starts out the way the last one was left.
+let nextStyle: TextStyleOptions = {
+  font: 'helvetica',
   size: 14,
   color: '#111111',
   bold: false,
   italic: false,
   underline: false,
-  repeat: false,
 }
 
-interface ActiveEditor {
-  el: HTMLDivElement
-  toolbar: HTMLDivElement
-  ann: TextAnnotation
-  isNew: boolean
-  sourceEl: HTMLElement | null
-  isRepeat: boolean
-  sourceArr: TextAnnotation[] | null
-  // The page the editor is anchored to. A new annotation is committed against
-  // this page, not against pdf.currentPage — in a continuous flow the user can
-  // scroll a different page into focus while the editor is still open.
-  uiIdx: number
-  origIdx: number
+let active: ActiveEditor | null = null
+const editing = shallowRef<EditingState | null>(null)
+
+// Per-element back-reference to the annotation it renders, so the element for a
+// given annotation can be found without assigning and tracking DOM ids.
+const PLACED_TEXT_ANN = new WeakMap<HTMLElement, TextAnnotation>()
+
+export function useTextEditing() {
+  return { editing }
 }
-
-let activeEditor: ActiveEditor | null = null
-
-// Per-element back-reference to the annotation it renders. Lets external callers
-// (the Inserted Text panel) find the placed-text DOM node for a given annotation
-// without us having to assign and track DOM ids.
-const PLACED_TEXT_ANN = new WeakMap<HTMLDivElement, TextAnnotation>()
 
 export function isEditorActive(): boolean {
-  return !!activeEditor
+  return active !== null
 }
 
-export function activeEditorPage(): number | null {
-  return activeEditor ? activeEditor.uiIdx : null
+function publishEditing(): void {
+  editing.value = active
+    ? { draft: { ...active.draft }, isRepeat: active.isRepeat, isNew: active.isNew }
+    : null
 }
 
 // Chromium doesn't dispatch `blur` when a focused element is removed from the
 // DOM, so a page unmounting under an open editor (grid mode, a new document)
 // would strand the singleton on a detached node: isEditorActive() would stay
-// true forever and the wrap's mousedown chain would early-return for good,
-// killing pan, placement and selection until Escape discarded the typing.
-export function commitEditorForPage(uiIdx: number): void {
-  if (activeEditor?.uiIdx === uiIdx) commitEditor()
+// true forever and the wrap's mousedown chain would early-return for good.
+export function commitEditorForPage(origIdx: number): void {
+  if (active?.origIdx === origIdx) commitEditor()
 }
 
 // Open the inline editor for an annotation that already lives in the store. The
-// caller is responsible for scrolling the page into view first; we look up the
-// rendered placed-text element on that page's overlay (so it can be hidden while
-// the editor is active) and invoke openEditor with the right isRepeat flag.
+// caller is responsible for scrolling the page into view first.
 export function editAnnotation(ann: TextAnnotation, isRepeat: boolean, uiIdx: number): void {
   const els = pageElsAt(uiIdx)
-  if (!els) return
-  let sourceEl: HTMLElement | null = null
-  for (const el of els.textOverlay.querySelectorAll<HTMLDivElement>('.placed-text')) {
-    if (PLACED_TEXT_ANN.get(el) === ann) {
-      sourceEl = el
-      break
-    }
-  }
-  openEditor({ ann, isRepeat, isNew: false, sourceEl, els })
+  if (els) openEditor(ann, isRepeat, false, els)
 }
+
+export function removeAnnotation(ann: TextAnnotation, isRepeat: boolean): void {
+  const pdf = usePdfStore()
+  if (isRepeat) pdf.removeRepeatText(ann)
+  else pdf.removeTextAnnotation(ann)
+  recordEdit()
+  offerUndo(isRepeat ? 'Text removed from every page' : 'Text removed')
+}
+
+// ---- Drawing ---------------------------------------------------------------
 
 // Rebuilds the overlay for one page, or for every painted page when called with
 // no argument. Pages outside the render window have no canvas and no overlay, so
@@ -110,537 +131,334 @@ export function drawTextOverlays(uiIdx?: number): void {
   }
   const seen = new Set<number>()
   for (const els of renderedPageEls()) {
-    seen.add(els.uiIdx)
+    seen.add(els.origIdx)
     drawPageOverlay(els)
   }
   // The page holding an open editor is pinned even when it is no longer painted.
-  if (activeEditor && !seen.has(activeEditor.uiIdx)) {
-    const els = pageElsAt(activeEditor.uiIdx)
+  if (active && !seen.has(active.origIdx)) {
+    const els = pageElsForOrig(active.origIdx)
     if (els) drawPageOverlay(els)
   }
 }
 
 function drawPageOverlay(els: PageEls): void {
   const pdf = usePdfStore()
-  const overlay = els.textOverlay
-
-  const editorEl = overlay.querySelector<HTMLDivElement>('.inline-text-editor')
-  const toolbarEl = overlay.querySelector<HTMLDivElement>('.inline-text-toolbar')
-  if (editorEl) editorEl.remove()
-  if (toolbarEl) toolbarEl.remove()
-  overlay.replaceChildren()
+  // Everything except the open editor, which would lose focus and its undo stack
+  // if it were taken out and put back.
+  for (const child of [...els.textOverlay.children]) {
+    if (child !== active?.el) child.remove()
+  }
 
   const perPage = pdf.textAnnotations
     .filter((a) => a.pageOriginalIdx === els.origIdx)
-    .map((a) => ({ ann: a, repeat: false }))
-  const repeats = pdf.repeatTexts.map((a) => ({ ann: a, repeat: true }))
+    .map((ann) => ({ ann, repeat: false }))
+  const repeats = pdf.repeatTexts.map((ann) => ({ ann, repeat: true }))
+  const nodes = [...perPage, ...repeats]
+    // Only the instance on the page being edited is hidden; a repeat text stays
+    // visible on all the other pages while its twin is open in the editor.
+    .filter(({ ann }) => !(active?.source === ann && active.origIdx === els.origIdx))
+    .map(({ ann, repeat }) => makePlacedTextEl(ann, repeat, els))
+  els.textOverlay.prepend(...nodes)
 
-  for (const { ann, repeat } of [...perPage, ...repeats]) {
-    // Only the instance on the page being edited is suppressed; a repeat text
-    // stays visible on all the other pages while its twin is open in the editor.
-    if (activeEditor && activeEditor.ann === ann && activeEditor.uiIdx === els.uiIdx) continue
-    overlay.appendChild(makePlacedTextEl(ann, repeat, els))
-  }
-
-  if (editorEl) overlay.appendChild(editorEl)
-  if (toolbarEl) overlay.appendChild(toolbarEl)
-  if (activeEditor && activeEditor.uiIdx === els.uiIdx) {
-    positionEditor(activeEditor.el, activeEditor.ann, els.origIdx)
-    positionToolbar(activeEditor.toolbar, activeEditor.el, overlay)
-  }
+  if (active?.origIdx === els.origIdx) styleTextEl(active.el, active.draft, active.isRepeat, els.origIdx)
 }
 
-function makePlacedTextEl(
-  ann: TextAnnotation,
-  isRepeat: boolean,
-  els: PageEls,
-): HTMLDivElement {
+function makePlacedTextEl(ann: TextAnnotation, isRepeat: boolean, els: PageEls): HTMLDivElement {
   const el = document.createElement('div')
-  el.className = `placed-text${isRepeat ? ' repeat' : ''}`
+  el.className = 'placed-text'
   el.textContent = ann.text
+  el.tabIndex = 0
+  el.setAttribute('role', 'button')
+  el.setAttribute('aria-label', `${isRepeat ? 'Text on every page' : 'Text'}: ${ann.text}. Enter to edit, arrow keys to move, Delete to remove.`)
   PLACED_TEXT_ANN.set(el, ann)
-  positionPlacedText(el, ann, els.origIdx)
-
-  if (isRepeat) {
-    const badge = document.createElement('span')
-    badge.className = 'placed-text-badge'
-    badge.textContent = '↻'
-    badge.title = 'Repeats on every page'
-    el.appendChild(badge)
-  }
-
-  const del = document.createElement('span')
-  del.className = 'placed-text-del'
-  del.textContent = '×'
-  del.title = 'Remove'
-  del.addEventListener('mousedown', (e) => e.stopPropagation())
-  del.addEventListener('click', (e) => {
-    e.stopPropagation()
-    const pdf = usePdfStore()
-    if (isRepeat) pdf.removeRepeatText(ann)
-    else pdf.removeTextAnnotation(ann)
-    drawTextOverlays()
-    toast('Text removed')
-  })
-  el.appendChild(del)
-
-  el.addEventListener('mousedown', (e) => onTextMouseDown(e, el, ann, els))
-  el.addEventListener('dblclick', (e) => {
-    e.preventDefault()
-    e.stopPropagation()
-    openEditor({ ann, isRepeat, isNew: false, sourceEl: el, els })
-  })
+  styleTextEl(el, ann, isRepeat, els.origIdx)
+  el.addEventListener('mousedown', (e) => onTextMouseDown(e, el, ann, isRepeat, els))
+  el.addEventListener('keydown', (e) => onTextKeyDown(e, ann, isRepeat, els))
   return el
 }
 
 // A page's rotation and unrotated dimensions, from the measured page box.
-function pageGeometry(origIdx: number): { rotation: number; uW: number; uH: number } {
-  const pdf = usePdfStore()
-  const rotation = pdf.rotationFor(origIdx)
+function pageGeometry(origIdx: number): PageGeometry {
+  const rotation = usePdfStore().rotationFor(origIdx)
   const size = pageSize(origIdx, rotation)
-  const { uW, uH } = unrotatedDims(size.width, size.height, rotation)
-  return { rotation, uW, uH }
+  return { rotation, ...unrotatedDims(size.width, size.height, rotation) }
 }
 
-function positionPlacedText(el: HTMLElement, ann: TextAnnotation, origIdx: number): void {
-  const pdf = usePdfStore()
-  const scale = pdf.zoom
-  const { rotation, uW, uH } = pageGeometry(origIdx)
-  const { cx, cy } = forwardTransform(ann.x, ann.y, uW, uH, rotation)
-  el.style.left = `${cx * scale}px`
-  el.style.top = `${cy * scale}px`
-  el.style.fontSize = `${ann.size * scale}px`
-  el.style.color = ann.color
-  el.style.fontFamily = cssFontFamily(ann.font || 'helvetica')
-  el.style.fontWeight = ann.bold ? '700' : '400'
-  el.style.fontStyle = ann.italic ? 'italic' : 'normal'
-  el.style.textDecoration = ann.underline ? 'underline' : 'none'
-  el.style.transformOrigin = '0 0'
-  el.style.transform = rotation ? `rotate(${rotation}deg)` : ''
+function styleTextEl(el: HTMLElement, ann: TextAnnotation, isRepeat: boolean, origIdx: number): void {
+  const scale = usePdfStore().zoom
+  const { cx, cy, angle } = viewPlacement(ann, isRepeat, pageGeometry(origIdx))
+  Object.assign(el.style, {
+    left: `${cx * scale}px`,
+    top: `${cy * scale}px`,
+    fontSize: `${ann.size * scale}px`,
+    lineHeight: String(TEXT_LINE_HEIGHT),
+    color: ann.color,
+    fontFamily: cssFontFamily(ann.font),
+    fontWeight: ann.bold ? '700' : '400',
+    fontStyle: ann.italic ? 'italic' : 'normal',
+    textDecoration: ann.underline ? 'underline' : 'none',
+    transformOrigin: '0 0',
+    transform: angle ? `rotate(${angle}deg)` : '',
+  })
 }
 
 // Repositions every rendered element that draws this annotation — one per
 // painted page for a repeat text, exactly one otherwise.
-function syncAnnotationEls(ann: TextAnnotation): void {
+function syncAnnotationEls(ann: TextAnnotation, isRepeat: boolean): void {
   for (const els of renderedPageEls()) {
-    for (const el of els.textOverlay.querySelectorAll<HTMLDivElement>('.placed-text')) {
-      if (PLACED_TEXT_ANN.get(el) === ann) positionPlacedText(el, ann, els.origIdx)
+    for (const el of els.textOverlay.querySelectorAll<HTMLElement>('.placed-text')) {
+      if (PLACED_TEXT_ANN.get(el) === ann) styleTextEl(el, ann, isRepeat, els.origIdx)
     }
   }
 }
+
+// ---- Moving ----------------------------------------------------------------
 
 function onTextMouseDown(
   e: MouseEvent,
   el: HTMLDivElement,
   ann: TextAnnotation,
+  isRepeat: boolean,
   els: PageEls,
 ): void {
   const pdf = usePdfStore()
-  if (pdf.pendingTextPlacement) return
-  if (activeEditor) return
-  if (e.button !== 0) return
+  if (pdf.pendingTextPlacement || e.button !== 0) return
   e.preventDefault()
   e.stopPropagation()
-  el.classList.add('dragging')
-  document.body.classList.add('text-dragging')
+  // Pressing on another text finishes the one being typed, then acts on this one.
+  if (active) {
+    commitEditor()
+    const redrawn = findTextEl(ann, els)
+    if (!redrawn) return
+    el = redrawn
+  }
+  el.focus({ preventScroll: true })
   const startX = e.clientX
   const startY = e.clientY
-  const origX = ann.x
-  const origY = ann.y
-  const scale = pdf.zoom
-  const { rotation, uW, uH } = pageGeometry(els.origIdx)
-  const isRepeat = pdf.repeatTexts.indexOf(ann) >= 0
+  const origin = { x: ann.x, y: ann.y }
+  const geom = pageGeometry(els.origIdx)
   let moved = false
 
   function onMove(ev: MouseEvent) {
-    const dCx = (ev.clientX - startX) / scale
-    const dCy = (ev.clientY - startY) / scale
-    const { dx, dy } = inverseDelta(dCx, dCy, rotation)
-    if (
-      !moved &&
-      Math.abs(ev.clientX - startX) + Math.abs(ev.clientY - startY) >
-        PDF_CONFIG.TEXT_DRAG_THRESHOLD_PX
-    ) {
+    const dx = ev.clientX - startX
+    const dy = ev.clientY - startY
+    // Nothing moves until it's clearly a drag, or every click to edit would also
+    // shift the text by a pixel.
+    if (!moved && Math.abs(dx) + Math.abs(dy) <= PDF_CONFIG.TEXT_DRAG_THRESHOLD_PX) return
+    if (!moved) {
       moved = true
+      el.classList.add('dragging')
+      document.body.classList.add('text-dragging')
     }
-    // Clamped to the page box: the stage clips its overflow, so a text dragged
-    // into the gutter between pages simply vanishes, recoverable only from the
-    // Texts panel.
-    ann.x = Math.max(0, Math.min(uW, origX + dx))
-    ann.y = Math.max(0, Math.min(uH, origY + dy))
-    // A repeat text is drawn on every painted page, so dragging one has to carry
-    // its twins along or they sit frozen until mouseup.
-    if (isRepeat) syncAnnotationEls(ann)
-    else positionPlacedText(el, ann, els.origIdx)
+    Object.assign(ann, movePlacement(origin, dx / pdf.zoom, dy / pdf.zoom, isRepeat, geom))
+    // A repeat text is drawn on every painted page, so dragging one carries its
+    // twins along.
+    syncAnnotationEls(ann, isRepeat)
   }
   function onUp() {
     document.removeEventListener('mousemove', onMove)
     document.removeEventListener('mouseup', onUp)
+    window.removeEventListener('blur', onUp)
     el.classList.remove('dragging')
     document.body.classList.remove('text-dragging')
-    if (moved) {
-      toast('Text moved')
-      return
-    }
-    // Click without drag: enter edit mode. The annotation lives in either
-    // textAnnotations or repeatTexts — repeatTexts has no pageOriginalIdx, so
-    // checking presence in the per-page array is the reliable discriminator.
-    const store = usePdfStore()
-    const isRepeat = store.repeatTexts.indexOf(ann) >= 0
-    openEditor({ ann, isRepeat, isNew: false, sourceEl: el, els })
+    if (moved) recordEdit()
+    else openEditor(ann, isRepeat, false, els)
   }
   document.addEventListener('mousemove', onMove)
   document.addEventListener('mouseup', onUp)
+  // A release outside the window is never delivered.
+  window.addEventListener('blur', onUp)
 }
 
+function onTextKeyDown(e: KeyboardEvent, ann: TextAnnotation, isRepeat: boolean, els: PageEls): void {
+  if (e.ctrlKey || e.metaKey || e.altKey) return
+  if (e.key === 'Enter' || e.key === ' ') {
+    openEditor(ann, isRepeat, false, els)
+  } else if (e.key === 'Delete' || e.key === 'Backspace') {
+    removeAnnotation(ann, isRepeat)
+  } else if (e.key.startsWith('Arrow')) {
+    const step = e.shiftKey ? NUDGE_LARGE : NUDGE
+    const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0
+    const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0
+    Object.assign(ann, movePlacement(ann, dx, dy, isRepeat, pageGeometry(els.origIdx)))
+    syncAnnotationEls(ann, isRepeat)
+    recordEdit()
+  } else {
+    return
+  }
+  e.preventDefault()
+  e.stopPropagation()
+}
+
+function findTextEl(ann: TextAnnotation, els: PageEls): HTMLDivElement | null {
+  for (const el of els.textOverlay.querySelectorAll<HTMLDivElement>('.placed-text')) {
+    if (PLACED_TEXT_ANN.get(el) === ann) return el
+  }
+  return null
+}
+
+// ---- Placing ---------------------------------------------------------------
+
 export function startTextPlacement(): void {
-  if (activeEditor) commitEditor()
-  const pdf = usePdfStore()
-  pdf.pendingTextPlacement = { ...DEFAULT_TEXT_OPTS } as typeof DEFAULT_TEXT_OPTS
-  const refs = useEditorRefs()
-  refs.canvasWrap.value?.classList.add('placing-text')
-  toast('Click on a page to place text')
+  commitEditor()
+  usePdfStore().pendingTextPlacement = true
+  useEditorRefs().canvasWrap.value?.classList.add('placing-text')
+}
+
+export function cancelTextPlacement(): void {
+  usePdfStore().pendingTextPlacement = false
+  useEditorRefs().canvasWrap.value?.classList.remove('placing-text')
 }
 
 export function placePendingTextAt(clientX: number, clientY: number): boolean {
   const pdf = usePdfStore()
-  const p = pdf.pendingTextPlacement
-  if (!p) return false
-  const els = pageElsAtPoint(clientX, clientY)
+  const els = pdf.pendingTextPlacement ? pageElsAtPoint(clientX, clientY) : null
   if (!els) return false
   const r = els.canvas.getBoundingClientRect()
-  const cxs = clientX - r.left
-  const cys = clientY - r.top
-  const scale = pdf.zoom
-  const { rotation, uW, uH } = pageGeometry(els.origIdx)
-  const { x, y } = inverseTransform(cxs / scale, cys / scale, uW, uH, rotation)
-  const ann: TextAnnotation = {
-    x,
-    y,
-    text: '',
-    size: p.size,
-    color: p.color,
-    font: p.font,
-    bold: !!p.bold,
-    italic: !!p.italic,
-    underline: !!p.underline,
-  }
-  pdf.pendingTextPlacement = null
-  useEditorRefs().canvasWrap.value?.classList.remove('placing-text')
-  openEditor({ ann, isRepeat: !!p.repeat, isNew: true, sourceEl: null, els })
+  const position = placementFromView(
+    (clientX - r.left) / pdf.zoom,
+    (clientY - r.top) / pdf.zoom,
+    false,
+    pageGeometry(els.origIdx),
+  )
+  cancelTextPlacement()
+  openEditor({ ...position, ...nextStyle, text: '' }, false, true, els)
   return true
 }
 
-interface OpenEditorOpts {
-  ann: TextAnnotation
-  isRepeat: boolean
-  isNew: boolean
-  sourceEl: HTMLElement | null
-  els: PageEls
-}
+// ---- Editing ---------------------------------------------------------------
 
-function openEditor({ ann, isRepeat, isNew, sourceEl, els }: OpenEditorOpts): void {
-  if (activeEditor) commitEditor()
-  const overlay = els.textOverlay
+function openEditor(ann: TextAnnotation, isRepeat: boolean, isNew: boolean, els: PageEls): void {
+  commitEditor()
 
   const el = document.createElement('div')
   el.className = 'inline-text-editor'
-  el.contentEditable = 'true'
+  // Plain text only: pasted formatting could neither be shown faithfully nor saved.
+  el.contentEditable = 'plaintext-only'
   el.spellcheck = false
-  el.textContent = ann.text || ''
-  applyEditorStyle(el, ann)
-  positionEditor(el, ann, els.origIdx)
+  el.setAttribute('role', 'textbox')
+  el.setAttribute('aria-multiline', 'true')
+  el.setAttribute('aria-label', 'Text on the page')
+  el.textContent = ann.text
   el.addEventListener('mousedown', (e) => e.stopPropagation())
   el.addEventListener('keydown', onEditorKeydown)
-  el.addEventListener('input', () => {
-    if (activeEditor) positionToolbar(activeEditor.toolbar, el, overlay)
-  })
   el.addEventListener('blur', () => {
     setTimeout(() => {
-      if (!activeEditor) return
-      const a = document.activeElement
-      if (a === activeEditor.el) return
-      if (activeEditor.toolbar.contains(a as Node)) return
+      if (active?.el !== el) return
+      const focused = document.activeElement
+      if (focused === el || focused?.closest('[data-text-bar]')) return
       commitEditor()
     }, 0)
   })
-  overlay.appendChild(el)
 
-  const tb = buildToolbar(ann, isRepeat, overlay)
-  overlay.appendChild(tb)
-
-  const pdf = usePdfStore()
-  activeEditor = {
+  active = {
     el,
-    toolbar: tb,
-    ann,
-    isNew,
-    sourceEl,
+    draft: { ...ann },
+    source: isNew ? null : ann,
+    sourceIsRepeat: isRepeat,
     isRepeat,
-    sourceArr: isNew ? null : isRepeat ? pdf.repeatTexts : pdf.textAnnotations,
-    uiIdx: els.uiIdx,
+    isNew,
     origIdx: els.origIdx,
   }
-  if (sourceEl) sourceEl.style.visibility = 'hidden'
+  els.textOverlay.append(el)
+  drawPageOverlay(els)
+  publishEditing()
+  focusEditor()
+}
 
-  positionToolbar(tb, el, overlay)
-  el.focus()
-  // Place caret at end
+function focusEditor(): void {
+  if (!active) return
+  active.el.focus({ preventScroll: true })
   const range = document.createRange()
-  range.selectNodeContents(el)
+  range.selectNodeContents(active.el)
   range.collapse(false)
   const sel = window.getSelection()
   sel?.removeAllRanges()
   sel?.addRange(range)
 }
 
-function positionEditor(el: HTMLElement, ann: TextAnnotation, origIdx: number): void {
-  const pdf = usePdfStore()
-  const scale = pdf.zoom
-  const { rotation, uW, uH } = pageGeometry(origIdx)
-  const { cx, cy } = forwardTransform(ann.x, ann.y, uW, uH, rotation)
-  el.style.left = `${cx * scale}px`
-  el.style.top = `${cy * scale}px`
-  el.style.fontSize = `${ann.size * scale}px`
-  el.style.transformOrigin = '0 0'
-  el.style.transform = rotation ? `rotate(${rotation}deg)` : ''
+export function updateEditingStyle(patch: Partial<TextStyleOptions>): void {
+  if (!active) return
+  Object.assign(active.draft, patch)
+  styleTextEl(active.el, active.draft, active.isRepeat, active.origIdx)
+  publishEditing()
 }
 
-function applyEditorStyle(el: HTMLElement, ann: TextAnnotation): void {
-  el.style.color = ann.color
-  el.style.fontFamily = cssFontFamily(ann.font || 'helvetica')
-  el.style.fontWeight = ann.bold ? '700' : '400'
-  el.style.fontStyle = ann.italic ? 'italic' : 'normal'
-  el.style.textDecoration = ann.underline ? 'underline' : 'none'
+export function setEditingRepeat(isRepeat: boolean): void {
+  if (!active || active.isRepeat === isRepeat) return
+  // The two kinds measure their position differently; convert, so the text stays
+  // where the user sees it.
+  const geom = pageGeometry(active.origIdx)
+  const { cx, cy } = viewPlacement(active.draft, active.isRepeat, geom)
+  Object.assign(active.draft, placementFromView(cx, cy, isRepeat, geom))
+  active.isRepeat = isRepeat
+  styleTextEl(active.el, active.draft, isRepeat, active.origIdx)
+  publishEditing()
 }
 
-function buildToolbar(
-  ann: TextAnnotation,
-  isRepeat: boolean,
-  overlay: HTMLElement,
-): HTMLDivElement {
-  const tb = document.createElement('div')
-  tb.className = 'inline-text-toolbar'
-  tb.addEventListener('mousedown', (e) => {
-    const tag = (e.target as HTMLElement).tagName
-    if (tag !== 'INPUT' && tag !== 'SELECT') e.preventDefault()
-  })
-
-  const fontSel = document.createElement('select')
-  fontSel.className = 'tb-input'
-  for (const f of FONTS) {
-    const o = document.createElement('option')
-    o.value = f
-    o.textContent = f.charAt(0).toUpperCase() + f.slice(1)
-    fontSel.appendChild(o)
-  }
-  fontSel.value = ann.font || 'helvetica'
-  fontSel.addEventListener('change', () => {
-    if (!activeEditor) return
-    activeEditor.ann.font = fontSel.value as FontFamily
-    applyEditorStyle(activeEditor.el, activeEditor.ann)
-    activeEditor.el.focus()
-  })
-
-  const sizeInput = document.createElement('input')
-  sizeInput.type = 'number'
-  sizeInput.className = 'tb-input tb-size'
-  sizeInput.min = '6'
-  sizeInput.max = '200'
-  sizeInput.value = String(ann.size)
-  sizeInput.addEventListener('input', () => {
-    if (!activeEditor) return
-    const v = Math.max(6, Math.min(200, parseInt(sizeInput.value, 10) || 14))
-    activeEditor.ann.size = v
-    activeEditor.el.style.fontSize = `${v * usePdfStore().zoom}px`
-    positionToolbar(activeEditor.toolbar, activeEditor.el, overlay)
-  })
-
-  const colorInput = document.createElement('input')
-  colorInput.type = 'color'
-  colorInput.className = 'tb-input tb-color'
-  colorInput.value = ann.color
-  colorInput.addEventListener('input', () => {
-    if (!activeEditor) return
-    activeEditor.ann.color = colorInput.value
-    activeEditor.el.style.color = colorInput.value
-  })
-
-  type StyleKey = 'bold' | 'italic' | 'underline'
-  const styleDefs: Array<{
-    key: StyleKey
-    label: string
-    extra: string
-    title: string
-  }> = [
-    { key: 'bold', label: 'B', extra: 'font-weight:700', title: 'Bold (Ctrl+B)' },
-    {
-      key: 'italic',
-      label: 'I',
-      extra: 'font-style:italic;font-family:serif',
-      title: 'Italic (Ctrl+I)',
-    },
-    {
-      key: 'underline',
-      label: 'U',
-      extra: 'text-decoration:underline',
-      title: 'Underline (Ctrl+U)',
-    },
-  ]
-  const styleBtns = styleDefs.map((s) => {
-    const btn = document.createElement('button')
-    btn.type = 'button'
-    btn.className = 'tb-btn tb-style'
-    btn.dataset.styleKey = s.key
-    btn.textContent = s.label
-    btn.setAttribute('style', s.extra)
-    btn.title = s.title
-    if (ann[s.key]) btn.classList.add('active')
-    btn.addEventListener('click', () => {
-      if (!activeEditor) return
-      const on = !btn.classList.contains('active')
-      btn.classList.toggle('active', on)
-      activeEditor.ann[s.key] = on
-      applyEditorStyle(activeEditor.el, activeEditor.ann)
-      activeEditor.el.focus()
-    })
-    return btn
-  })
-
-  const repeatLabel = document.createElement('label')
-  repeatLabel.className = 'tb-check'
-  repeatLabel.title = 'Repeat on every page (header / footer)'
-  const repeatCb = document.createElement('input')
-  repeatCb.type = 'checkbox'
-  repeatCb.checked = isRepeat
-  const repText = document.createElement('span')
-  repText.textContent = 'Repeat'
-  repeatLabel.append(repeatCb, repText)
-  repeatCb.addEventListener('change', () => {
-    if (!activeEditor) return
-    activeEditor.isRepeat = repeatCb.checked
-  })
-
-  const doneBtn = document.createElement('button')
-  doneBtn.type = 'button'
-  doneBtn.className = 'tb-btn tb-done'
-  doneBtn.title = 'Done (Enter)'
-  doneBtn.innerHTML =
-    '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>'
-  doneBtn.addEventListener('click', () => commitEditor())
-
-  const cancelBtn = document.createElement('button')
-  cancelBtn.type = 'button'
-  cancelBtn.className = 'tb-btn tb-cancel'
-  cancelBtn.title = 'Cancel (Esc)'
-  cancelBtn.textContent = '×'
-  cancelBtn.addEventListener('click', () => cancelEditor())
-
-  tb.append(fontSel, sizeInput, colorInput, ...styleBtns, repeatLabel, doneBtn, cancelBtn)
-  return tb
-}
-
-function positionToolbar(tb: HTMLElement, editorEl: HTMLElement, overlay: HTMLElement): void {
-  const ow = overlay.clientWidth
-  const editorTop = parseFloat(editorEl.style.top) || 0
-  const editorLeft = parseFloat(editorEl.style.left) || 0
-  const editorH = editorEl.offsetHeight || 24
-  const tbW = tb.offsetWidth || 320
-  const tbH = tb.offsetHeight || 36
-  let top = editorTop - tbH - 10
-  if (top < 0) top = editorTop + editorH + 10
-  let left = editorLeft
-  if (left + tbW > ow) left = Math.max(0, ow - tbW - 4)
-  if (left < 0) left = 0
-  tb.style.top = `${top}px`
-  tb.style.left = `${left}px`
+export function refocusEditor(): void {
+  active?.el.focus({ preventScroll: true })
 }
 
 function onEditorKeydown(e: KeyboardEvent): void {
-  if (!activeEditor) return
+  if (!active) return
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault()
+    e.stopPropagation()
     commitEditor()
     return
   }
   if (e.key === 'Escape') {
     e.preventDefault()
+    e.stopPropagation()
     cancelEditor()
     return
   }
-  if (e.ctrlKey || e.metaKey) {
-    const k = e.key.toLowerCase()
-    if (k === 'b' || k === 'i' || k === 'u') {
-      e.preventDefault()
-      const map: Record<string, 'bold' | 'italic' | 'underline'> = {
-        b: 'bold',
-        i: 'italic',
-        u: 'underline',
-      }
-      const key = map[k]
-      const on = !activeEditor.ann[key]
-      activeEditor.ann[key] = on
-      applyEditorStyle(activeEditor.el, activeEditor.ann)
-      const btn = activeEditor.toolbar.querySelector<HTMLButtonElement>(
-        `.tb-style[data-style-key="${key}"]`,
-      )
-      if (btn) btn.classList.toggle('active', on)
-    }
-  }
+  if (!e.ctrlKey && !e.metaKey) return
+  const style = ({ b: 'bold', i: 'italic', u: 'underline' } as const)[e.key.toLowerCase() as 'b' | 'i' | 'u']
+  if (!style) return
+  e.preventDefault()
+  updateEditingStyle({ [style]: !active.draft[style] })
+}
+
+function closeEditor(): ActiveEditor | null {
+  const closed = active
+  active = null
+  closed?.el.remove()
+  publishEditing()
+  return closed
+}
+
+export function cancelEditor(): void {
+  if (closeEditor()) drawTextOverlays()
 }
 
 export function commitEditor(): void {
-  if (!activeEditor) return
-  const { el, toolbar, ann, isNew, sourceArr, isRepeat, origIdx } = activeEditor
-  const text = (el.innerText || '').replace(/\s+$/g, '').trim()
-  el.remove()
-  toolbar.remove()
-  activeEditor = null
-
+  if (!active) return
+  const text = active.el.innerText.replace(/\u00a0/g, ' ').trimEnd()
+  const { draft, source, sourceIsRepeat, isRepeat, origIdx } = closeEditor() as ActiveEditor
   const pdf = usePdfStore()
-  if (!text) {
-    if (!isNew && sourceArr) {
-      const idx = sourceArr.indexOf(ann)
-      if (idx >= 0) sourceArr.splice(idx, 1)
-      toast('Text removed')
-    }
+
+  if (!text.trim()) {
+    if (source) removeAnnotation(source, sourceIsRepeat)
     drawTextOverlays()
     return
   }
 
-  ann.text = text
-  if (isNew) {
-    if (isRepeat) {
-      delete (ann as { pageOriginalIdx?: number }).pageOriginalIdx
-      pdf.addRepeatText(ann)
-    } else {
-      ann.pageOriginalIdx = origIdx
-      pdf.addTextAnnotation(ann)
-    }
-    toast('Text added — drag to move, double-click to edit', 'success')
-  } else {
-    const wasRepeat = sourceArr === pdf.repeatTexts
-    if (wasRepeat !== isRepeat) {
-      const fromArr = wasRepeat ? pdf.repeatTexts : pdf.textAnnotations
-      const idx = fromArr.indexOf(ann)
-      if (idx >= 0) fromArr.splice(idx, 1)
-      if (isRepeat) {
-        delete (ann as { pageOriginalIdx?: number }).pageOriginalIdx
-        pdf.addRepeatText(ann)
-      } else {
-        ann.pageOriginalIdx = origIdx
-        pdf.addTextAnnotation(ann)
-      }
-    }
-  }
-  drawTextOverlays()
-}
+  const { font, size, color, bold, italic, underline } = draft
+  nextStyle = { font, size, color, bold, italic, underline }
+  draft.text = text
+  if (isRepeat) delete draft.pageOriginalIdx
+  else draft.pageOriginalIdx = origIdx
 
-export function cancelEditor(): void {
-  if (!activeEditor) return
-  const { el, toolbar, sourceEl } = activeEditor
-  el.remove()
-  toolbar.remove()
-  if (sourceEl) sourceEl.style.visibility = ''
-  activeEditor = null
+  if (source && sourceIsRepeat === isRepeat) {
+    Object.assign(source, draft)
+  } else {
+    if (source && sourceIsRepeat) pdf.removeRepeatText(source)
+    else if (source) pdf.removeTextAnnotation(source)
+    if (isRepeat) pdf.addRepeatText(draft)
+    else pdf.addTextAnnotation(draft)
+  }
+  recordEdit()
+  drawTextOverlays()
 }

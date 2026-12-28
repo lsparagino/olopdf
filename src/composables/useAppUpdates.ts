@@ -1,5 +1,6 @@
 import { onBeforeUnmount, onMounted } from 'vue'
 import { toast } from '@/composables/useToast'
+import { confirmLeavingDocument } from '@/composables/useUnsavedChanges'
 import { ipcSend } from '@/utils/electron'
 import type { IpcRendererEvent } from 'electron'
 
@@ -24,8 +25,12 @@ export function useAppUpdates() {
 
   const onAvailable = (_e: IpcRendererEvent, payload: AvailablePayload) => {
     if (payload.portable) {
-      toast(`OloPDF ${payload.version} is available — opening Releases page`, 'success')
-      ipcSend('update:open-releases')
+      // Offered, not opened: a browser window popping up on every launch is what
+      // this used to do.
+      toast(`OloPDF ${payload.version} is available`, '', {
+        sticky: true,
+        action: { label: 'Download', run: () => ipcSend('update:open-releases') },
+      })
       return
     }
     toast(`Downloading OloPDF ${payload.version}…`, '')
@@ -33,12 +38,19 @@ export function useAppUpdates() {
   const onDownloaded = (_e: IpcRendererEvent, payload: DownloadedPayload) => {
     // Sticky: until the user relaunches they're still running the old version,
     // and a fix they were told about "not working" is easy to misread.
-    toast(`OloPDF ${payload.version} ready — relaunch to install`, 'success', { sticky: true })
+    toast(`OloPDF ${payload.version} is ready to install`, 'success', {
+      sticky: true,
+      action: { label: 'Restart now', run: () => void restartToUpdate() },
+    })
   }
   const onError = (_e: IpcRendererEvent, payload: ErrorPayload) => {
     // Silent in production-noise terms — log only. A failed update check
     // shouldn't surface a scary toast to the user.
     console.warn('[updater]', payload.message)
+  }
+
+  async function restartToUpdate() {
+    if (await confirmLeavingDocument()) ipcSend('update:install')
   }
 
   onMounted(() => {

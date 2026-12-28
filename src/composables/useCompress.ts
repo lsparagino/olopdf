@@ -17,13 +17,13 @@
 // the UI can show a meaningful progress bar and abort cleanly.
 
 import { ref } from 'vue'
-import { usePdfjs } from '@/composables/usePdfEngine'
+import { openPdfjsDocument, releasePdfjsDocument } from '@/composables/usePdfEngine'
 import { loadPdfDocument } from '@/utils/pdfEncryption'
 
 const pdfLib = (window as unknown as { require: (m: string) => typeof import('pdf-lib') }).require(
   'pdf-lib',
 )
-const { PDFDocument, PDFName, PDFNumber, PDFRawStream } = pdfLib
+const { PDFDocument, PDFName, PDFNumber, PDFRawStream, PDFRef } = pdfLib
 
 export type CompressStrategy = 'auto' | 'rasterize' | 'image-only'
 export type CompressPreset = 'low' | 'medium' | 'high'
@@ -190,9 +190,19 @@ async function rasterizeCompress(
   preset: PresetSettings,
   onProgress: (p: CompressProgress) => void,
 ): Promise<Uint8Array> {
-  const pdfjs = usePdfjs()
-  // pdf.js transfers the buffer; pass a copy so the caller keeps the original.
-  const srcDoc = (await pdfjs.getDocument({ data: srcBytes.slice(0) }).promise) as PdfjsDocLike
+  const srcDoc = (await openPdfjsDocument(srcBytes)) as PdfjsDocLike
+  try {
+    return await rasterizePages(srcDoc, preset, onProgress)
+  } finally {
+    releasePdfjsDocument(srcDoc)
+  }
+}
+
+async function rasterizePages(
+  srcDoc: PdfjsDocLike,
+  preset: PresetSettings,
+  onProgress: (p: CompressProgress) => void,
+): Promise<Uint8Array> {
   const out = await PDFDocument.create()
   const scale = dpiToScale(preset.dpi)
 
@@ -255,6 +265,33 @@ function readFilters(stream: import('pdf-lib').PDFRawStream): string[] {
     .filter(Boolean)
 }
 
+// Drops the APP1 (EXIF/XMP) segments that sit before the image data.
+export function withoutExif(jpeg: Uint8Array): Uint8Array {
+  if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8) return jpeg
+  const parts: Uint8Array[] = [jpeg.subarray(0, 2)]
+  let at = 2
+  let dropped = false
+  while (at + 4 <= jpeg.length && jpeg[at] === 0xff) {
+    const marker = jpeg[at + 1]
+    // Start of scan, or a marker without a length: image data from here on.
+    if (marker === 0xda || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0xff) break
+    const end = at + 2 + ((jpeg[at + 2] << 8) | jpeg[at + 3])
+    if (end > jpeg.length) return jpeg
+    if (marker === 0xe1) dropped = true
+    else parts.push(jpeg.subarray(at, end))
+    at = end
+  }
+  if (!dropped) return jpeg
+  parts.push(jpeg.subarray(at))
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0))
+  let offset = 0
+  for (const part of parts) {
+    out.set(part, offset)
+    offset += part.length
+  }
+  return out
+}
+
 interface DecodedJpeg {
   canvas: HTMLCanvasElement
   naturalW: number
@@ -271,6 +308,9 @@ async function decodeJpegBytesToCanvas(
   jpegBytes: Uint8Array,
   target?: { w: number; h: number },
 ): Promise<DecodedJpeg> {
+  // PDF readers ignore EXIF, browsers apply it: a photo tagged "rotate 90°" would
+  // come back turned on its side, squeezed into the original's shape.
+  jpegBytes = withoutExif(jpegBytes)
   // Cast — recent dom lib types tightened BlobPart to ArrayBufferView<ArrayBuffer>
   // and our Uint8Array can carry an ArrayBufferLike. The runtime accepts both.
   const blob = new Blob([jpegBytes as BlobPart], { type: 'image/jpeg' })
@@ -329,6 +369,20 @@ function isSafeImageStream(stream: import('pdf-lib').PDFRawStream): boolean {
   return color === 'rgb' || color === 'gray'
 }
 
+// Images that serve as another image's transparency mask. They look like any gray
+// JPEG but must stay single-channel; the canvas can only write three.
+function collectMaskRefs(ctx: import('pdf-lib').PDFContext): Set<import('pdf-lib').PDFObject> {
+  const refs = new Set<import('pdf-lib').PDFObject>()
+  for (const [, obj] of ctx.enumerateIndirectObjects()) {
+    if (!(obj instanceof PDFRawStream)) continue
+    for (const key of ['SMask', 'Mask']) {
+      const ref = obj.dict.get(PDFName.of(key))
+      if (ref instanceof PDFRef) refs.add(ref)
+    }
+  }
+  return refs
+}
+
 interface ImageRecompressStats {
   imagesTouched: number
   imagesSkipped: number
@@ -359,16 +413,18 @@ async function imageRecompress(
     color: ColorSpaceKind
   }
   const candidates: Candidate[] = []
+  const maskRefs = collectMaskRefs(ctx)
   for (const [ref, obj] of ctx.enumerateIndirectObjects()) {
     if (!(obj instanceof PDFRawStream)) continue
     const subtype = obj.dict.lookup(PDFName.of('Subtype'))
     if (!subtype || subtype.toString() !== '/Image') continue
     const filters = readFilters(obj)
-    if (!filters.includes('DCTDecode')) continue
+    // A second filter on top means the stream isn't a plain JPEG file.
+    if (filters.length !== 1 || filters[0] !== 'DCTDecode') continue
     candidates.push({
       ref,
       stream: obj,
-      safe: isSafeImageStream(obj),
+      safe: !maskRefs.has(ref) && isSafeImageStream(obj),
       color: classifyColorSpace(obj),
     })
   }
@@ -426,10 +482,11 @@ async function imageRecompress(
       }
 
       // Clone the dict and rewrite anything the recompression changed.
-      // Right now the only mutation is /Width and /Height when we downsampled
-      // — color space stays untouched because we only handle DeviceRGB /
-      // DeviceGray images, which round-trip through the JPEG codec faithfully.
       const newDict = stream.dict.clone(ctx)
+      // The canvas always writes three channels, also for a gray source.
+      newDict.set(PDFName.of('ColorSpace'), PDFName.of('DeviceRGB'))
+      newDict.set(PDFName.of('BitsPerComponent'), PDFNumber.of(8))
+      newDict.delete(PDFName.of('DecodeParms'))
       if (target.downsampled) {
         newDict.set(PDFName.of('Width'), PDFNumber.of(target.w))
         newDict.set(PDFName.of('Height'), PDFNumber.of(target.h))
@@ -572,12 +629,24 @@ async function autoCompress(
   }
 }
 
-export async function compressPdf(opts: {
+interface CompressOptions {
   srcBytes: ArrayBuffer
   strategy: CompressStrategy
   preset: CompressPreset
   onProgress?: (p: CompressProgress) => void
-}): Promise<CompressResult> {
+}
+
+let activeRun: Promise<unknown> = Promise.resolve()
+
+// Runs are strictly one after another: a cancelled run only stops at its next
+// page, and starting over before that would clear the flag it's waiting for.
+export function compressPdf(opts: CompressOptions): Promise<CompressResult> {
+  const run = activeRun.catch(() => undefined).then(() => runCompression(opts))
+  activeRun = run
+  return run
+}
+
+async function runCompression(opts: CompressOptions): Promise<CompressResult> {
   const settings = COMPRESS_PRESETS[opts.preset]
   const progress = opts.onProgress ?? (() => {})
   cancelRequested.value = false

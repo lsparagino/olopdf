@@ -6,13 +6,13 @@ import { usePdfStore } from '@/stores/pdf'
 // Why: Chromium leaks zoom through any single defense — without these capture-phase
 // listeners, Ctrl+= / Ctrl+- / Ctrl+0 / Ctrl+wheel zoom the whole UI even with
 // webFrame.setZoomFactor and main-process resets in place. The intercept reroutes
-// those gestures to the PDF zoom engine via a custom event that zoom-pan listens to.
+// those gestures to the PDF zoom engine via a custom event that the screen showing pages listens to.
 export function useChromeZoomDefense() {
   const route = useRoute()
   const pdf = usePdfStore()
 
-  function inEditorActive(): boolean {
-    return route.name === 'editor' && !pdf.gridMode
+  function showsPages(): boolean {
+    return route.name === 'compare' || (route.name === 'editor' && !pdf.gridMode)
   }
 
   function onKeyDown(e: KeyboardEvent) {
@@ -20,7 +20,7 @@ export function useChromeZoomDefense() {
     if (!['+', '=', '-', '_', '0'].includes(e.key)) return
     e.preventDefault()
     e.stopPropagation()
-    if (!inEditorActive()) return
+    if (!showsPages()) return
     const detail = e.key === '0' ? 'fit' : e.key === '-' || e.key === '_' ? 'out' : 'in'
     window.dispatchEvent(new CustomEvent('pdf:zoom-key', { detail }))
   }
@@ -29,7 +29,7 @@ export function useChromeZoomDefense() {
     if (!(e.ctrlKey || e.metaKey)) return
     e.preventDefault()
     e.stopPropagation()
-    if (!inEditorActive()) return
+    if (!showsPages()) return
     window.dispatchEvent(
       new CustomEvent('pdf:wheel-zoom', { detail: { direction: e.deltaY < 0 ? 1 : -1 } }),
     )

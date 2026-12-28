@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, nativeTheme, shell } = require('electron');
 const path = require('path');
 const fs = require('fs').promises;
 const fsSync = require('fs');
@@ -53,7 +53,9 @@ function createWindow() {
     minWidth: 1000,
     minHeight: 650,
     frame: false,
-    backgroundColor: '#0a0a14',
+    // Matches --color-bg in src/assets/main.css, so the window doesn't flash
+    // the wrong colour before the renderer paints.
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1b1b1e' : '#f3f3f5',
     show: false,
     autoHideMenuBar: true,
     icon: APP_ICON,

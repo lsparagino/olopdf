@@ -2,6 +2,8 @@ import { nextTick } from 'vue'
 import { usePdfStore } from '@/stores/pdf'
 import { invalidatePage, measurePage } from '@/composables/usePageMetrics'
 import { scrollToPage, setFitAnchor } from '@/composables/useViewerScroll'
+import { offerUndo, recordEdit } from '@/composables/useEditHistory'
+import { commitEditor } from '@/composables/useTextOverlay'
 import { toast } from '@/composables/useToast'
 
 // "Go to page" is a scroll in the continuous flow, not a re-render. nextTick lets
@@ -19,30 +21,33 @@ export async function gotoPage(
 
 export async function deletePage(uiIdx: number): Promise<void> {
   const pdf = usePdfStore()
+  commitEditor()
   if (!pdf.deletePageAt(uiIdx)) {
-    toast('Cannot delete the only page', 'error')
+    toast("A PDF needs at least one page, so this one can't be deleted", 'warn')
     return
   }
+  recordEdit()
   await nextTick()
   scrollToPage(pdf.currentPage, 'auto')
-  // Bookmarks may have been purged; refresh dependent views.
-  window.dispatchEvent(new CustomEvent('pdf:bookmarks-changed'))
-  toast('Page removed')
+  offerUndo(`Page ${uiIdx + 1} deleted`)
 }
 
 export async function movePage(src: number, dest: number): Promise<void> {
   const pdf = usePdfStore()
+  commitEditor()
   pdf.movePageOrder(src, dest)
+  recordEdit()
   await nextTick()
   scrollToPage(pdf.currentPage, 'auto')
-  window.dispatchEvent(new CustomEvent('pdf:bookmarks-changed'))
 }
 
 export async function rotatePage(uiIdx: number, dir: 'cw' | 'ccw'): Promise<void> {
   const pdf = usePdfStore()
+  commitEditor()
   const origIdx = pdf.pageOrder[uiIdx]
   const next = pdf.rotatePage(uiIdx, dir)
   if (next === null) return
+  recordEdit()
   // The page box swaps for 90/270, so its cached measurement is stale — remeasure
   // before the flow relays out, otherwise the row briefly keeps the old height.
   invalidatePage(origIdx)
@@ -52,5 +57,4 @@ export async function rotatePage(uiIdx: number, dir: 'cw' | 'ccw'): Promise<void
   setFitAnchor(uiIdx)
   await nextTick()
   scrollToPage(uiIdx, 'auto')
-  toast(dir === 'cw' ? 'Rotated clockwise' : 'Rotated counter-clockwise')
 }

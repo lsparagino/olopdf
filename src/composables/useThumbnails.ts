@@ -1,3 +1,7 @@
+// Page thumbnails: painted only while they're near the viewport, a couple at a
+// time. Painting all of them on open kept the worker busy for the whole document
+// before the page the user is looking at got its turn.
+
 import { usePdfStore } from '@/stores/pdf'
 
 interface PdfPageLike {
@@ -7,43 +11,93 @@ interface PdfPageLike {
   }
 }
 
-export async function paintThumb(
+interface ThumbJob {
+  canvas: HTMLCanvasElement
+  key: string
+  origIdx: number
+  rotation: number
+  targetWidth: number
+}
+
+const MAX_PARALLEL = 2
+// A thumbnail is ~0.3 MB of pixels, so this bounds the cache at roughly 50 MB.
+const MAX_CACHED = 160
+
+const cache = new Map<string, HTMLCanvasElement>()
+const wanted = new WeakMap<HTMLCanvasElement, string>()
+const queue: ThumbJob[] = []
+let running = 0
+
+function cacheKey(origIdx: number, rotation: number, targetWidth: number): string {
+  return `${usePdfStore().documentId}:${origIdx}:${rotation}:${targetWidth}`
+}
+
+function blit(canvas: HTMLCanvasElement, source: HTMLCanvasElement): void {
+  canvas.width = source.width
+  canvas.height = source.height
+  canvas.getContext('2d')?.drawImage(source, 0, 0)
+}
+
+export function paintThumb(
   canvas: HTMLCanvasElement,
   origIdx: number,
+  rotation: number,
   targetWidth: number,
-): Promise<void> {
-  const pdf = usePdfStore()
-  const wrap = canvas.parentElement
-  const cached = pdf.thumbCache.get(origIdx)
+): void {
+  const key = cacheKey(origIdx, rotation, targetWidth)
+  wanted.set(canvas, key)
+  const cached = cache.get(key)
   if (cached) {
-    const img = new Image()
-    img.onload = () => {
-      canvas.width = img.width
-      canvas.height = img.height
-      if (wrap) wrap.style.aspectRatio = `${img.width} / ${img.height}`
-      canvas.getContext('2d')?.drawImage(img, 0, 0)
-    }
-    img.src = cached
+    blit(canvas, cached)
     return
   }
-  if (!pdf.pdfjsDoc) return
+  queue.push({ canvas, key, origIdx, rotation, targetWidth })
+  pump()
+}
+
+// Scrolled out of reach: skip it if it's still queued, and free its pixels.
+export function releaseThumb(canvas: HTMLCanvasElement): void {
+  wanted.delete(canvas)
+  canvas.width = 0
+  canvas.height = 0
+}
+
+function pump(): void {
+  while (running < MAX_PARALLEL) {
+    const job = queue.shift()
+    if (!job) return
+    if (wanted.get(job.canvas) !== job.key) continue
+    running++
+    void runJob(job).finally(() => {
+      running--
+      pump()
+    })
+  }
+}
+
+async function runJob({ canvas, key, origIdx, rotation, targetWidth }: ThumbJob): Promise<void> {
+  const doc = usePdfStore().pdfjsDoc
+  if (!doc) return
   try {
-    const page = (await pdf.pdfjsDoc.getPage(origIdx + 1)) as PdfPageLike
-    const rotation = pdf.rotationFor(origIdx)
-    const vp1 = page.getViewport({ scale: 1, rotation })
-    const scale = targetWidth / vp1.width
-    const viewport = page.getViewport({ scale, rotation })
-    const w = Math.floor(viewport.width)
-    const h = Math.floor(viewport.height)
-    canvas.width = w
-    canvas.height = h
-    if (wrap) wrap.style.aspectRatio = `${w} / ${h}`
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
-    await page.render({ canvasContext: ctx, viewport }).promise
-    pdf.thumbCache.set(origIdx, canvas.toDataURL('image/png'))
+    let painted = cache.get(key)
+    if (!painted) {
+      const page = (await doc.getPage(origIdx + 1)) as PdfPageLike
+      const scale = targetWidth / page.getViewport({ scale: 1, rotation }).width
+      const viewport = page.getViewport({ scale, rotation })
+      // Off screen first: two renders for the same thumbnail (a quick double
+      // rotate) must not draw over each other on the visible canvas.
+      painted = document.createElement('canvas')
+      painted.width = Math.max(1, Math.floor(viewport.width))
+      painted.height = Math.max(1, Math.floor(viewport.height))
+      const ctx = painted.getContext('2d')
+      if (!ctx) return
+      await page.render({ canvasContext: ctx, viewport }).promise
+      cache.set(key, painted)
+      while (cache.size > MAX_CACHED) cache.delete(cache.keys().next().value as string)
+    }
+    if (wanted.get(canvas) === key) blit(canvas, painted)
   } catch {
-    /* ignore — page may have been deleted mid-render */
+    /* the page can't be drawn, or its document was closed */
   }
 }
 
@@ -82,6 +136,8 @@ export function createPageDragHandlers(
       dragSrcIdx = null
     },
     onDragOver(e) {
+      // Files dragged in from outside are not a reorder.
+      if (dragSrcIdx === null) return
       e.preventDefault()
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
       const el = e.currentTarget as HTMLElement
@@ -92,7 +148,10 @@ export function createPageDragHandlers(
       el.classList.toggle('drop-after', !before)
     },
     onDragLeave(e) {
-      ;(e.currentTarget as HTMLElement).classList.remove('drop-before', 'drop-after')
+      const el = e.currentTarget as HTMLElement
+      // dragleave also fires when the pointer crosses onto a child element.
+      if (el.contains(e.relatedTarget as Node | null)) return
+      el.classList.remove('drop-before', 'drop-after')
     },
     onDrop(e, uiIdx, ax) {
       e.preventDefault()

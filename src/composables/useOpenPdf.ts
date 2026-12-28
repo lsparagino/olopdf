@@ -6,8 +6,11 @@ import { toast } from '@/composables/useToast'
 import { describeError } from '@/utils/errors'
 import { addRecent } from '@/composables/useRecents'
 import { type Bookmark, usePdfStore } from '@/stores/pdf'
-import { usePdfjs } from '@/composables/usePdfEngine'
+import { openPdfjsDocument, releasePdfjsDocument } from '@/composables/usePdfEngine'
+import { resetEditHistory } from '@/composables/useEditHistory'
 import { resetPageMetrics } from '@/composables/usePageMetrics'
+import { normalizeRotation } from '@/utils/pdf'
+import { confirmLeavingDocument } from '@/composables/useUnsavedChanges'
 import { resetViewerScroll } from '@/composables/useViewerScroll'
 
 interface OutlineNode {
@@ -34,8 +37,9 @@ export async function openPdfFromPath(filePath: string): Promise<void> {
   // Use the singleton router instance, not useRouter() — this function runs inside async
   // click handlers that fire after the component's setup() returns, so useRouter() would
   // see no active instance and return undefined.
+  if (!(await confirmLeavingDocument())) return
   try {
-    showLoading('Opening PDF...')
+    showLoading('Opening PDF…')
     const ab = await readFileAsArrayBuffer(filePath)
     await loadPdfBytes(ab, filePath)
     await router.push({ name: 'editor' })
@@ -43,32 +47,47 @@ export async function openPdfFromPath(filePath: string): Promise<void> {
   } catch (err) {
     console.error(err)
     const msg = describeError(err)
-    toast(`Failed to open PDF: ${msg}`, 'error', { sticky: true })
+    toast(`Couldn't open ${basenameOf(filePath)}: ${msg}`, 'error', { sticky: true })
   } finally {
     hideLoading()
   }
 }
 
 export async function loadPdfBytes(arrayBuffer: ArrayBuffer, filePath: string | null): Promise<void> {
-  const pdfjs = usePdfjs()
-  // pdf.js transfers the buffer it's given — keep an untouched copy in the store.
-  const pdfjsCopy = arrayBuffer.slice(0)
-  const doc = await pdfjs.getDocument({ data: pdfjsCopy }).promise
+  const doc = await openPdfjsDocument(arrayBuffer)
   const store = usePdfStore()
-  store.resetForNewDocument(arrayBuffer, filePath, doc, doc.numPages)
+  const previous = store.pdfjsDoc
+  const rotations = await readPageRotations(doc)
+  // Read before the store switches over, so the screen never shows the new
+  // document with a half-filled bookmarks panel.
+  const imported = await importBookmarksFromOutline(doc)
+  store.resetForNewDocument(arrayBuffer, filePath, doc, doc.numPages, rotations)
   // The viewer's geometry caches are module singletons that outlive the editor
   // screen, so clear them here rather than relying on the screen remounting —
   // opening a document from within the editor never unmounts it.
   resetPageMetrics()
   resetViewerScroll()
-  // Read the source PDF's existing /Outlines tree (if any) and seed the store
-  // so the bookmarks panel reflects what the file already has.
-  const imported = await importBookmarksFromOutline(doc)
   if (imported.length > 0) {
     store.bookmarks = imported
     store.sortBookmarks()
     store.normalizeBookmarkLevels()
   }
+  resetEditHistory()
+  if (previous) releasePdfjsDocument(previous)
+}
+
+// Known for every page before anything is laid out: a scan stored sideways with
+// /Rotate has to be measured, drawn and saved with that rotation from the start.
+async function readPageRotations(doc: PDFDocumentProxy): Promise<number[]> {
+  return Promise.all(
+    Array.from({ length: doc.numPages }, async (_, i) => {
+      try {
+        return normalizeRotation((await doc.getPage(i + 1)).rotate)
+      } catch {
+        return 0
+      }
+    }),
+  )
 }
 
 async function importBookmarksFromOutline(doc: PDFDocumentProxy): Promise<Bookmark[]> {
@@ -127,8 +146,9 @@ async function resolveOutlineDestination(
       typeof arr[3] === 'number'
     ) {
       const page = await doc.getPage(pageOriginalIdx + 1)
-      const vp = page.getViewport({ scale: 1 })
-      return { pageOriginalIdx, x: arr[2], y: vp.height - arr[3] }
+      // Relative to the visible box, which needn't start at the page's origin.
+      const [left, , , top] = page.view
+      return { pageOriginalIdx, x: Math.max(0, arr[2] - left), y: Math.max(0, top - arr[3]) }
     }
     return { pageOriginalIdx }
   } catch {

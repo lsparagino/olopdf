@@ -1,94 +1,90 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
-import { ipcSend } from '@/utils/electron'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRoute } from 'vue-router'
+import type { IpcRendererEvent } from 'electron'
+import AppLogo from '@/components/layout/AppLogo.vue'
 import { useChromeZoomDefense } from '@/composables/useChromeZoomDefense'
+import { useEditHistory } from '@/composables/useEditHistory'
+import { basenameOf } from '@/composables/useOpenPdf'
+import { usePdfStore } from '@/stores/pdf'
+import { ipcSend } from '@/utils/electron'
 
 useChromeZoomDefense()
+
+const route = useRoute()
+const pdf = usePdfStore()
+const { isDirty } = useEditHistory()
+const maximized = ref(false)
+
+const documentName = computed(() => (route.name === 'editor' && pdf.pdfjsDoc ? basenameOf(pdf.filePath) : ''))
+
+const { ipcRenderer, webFrame } = window.require('electron') as typeof import('electron')
+
+function onWindowState(_e: IpcRendererEvent, isMaximized: boolean) {
+  maximized.value = isMaximized
+}
 
 onMounted(() => {
   // Layer 1 of the zoom defense: lock the renderer's base zoom factor.
   // Reason: Chromium leaks zoom through any single defense; main.js has the others.
-  const { webFrame } = window.require('electron') as typeof import('electron')
   try {
     webFrame.setZoomFactor(1)
     webFrame.setVisualZoomLevelLimits(1, 1)
-  } catch {}
+  } catch {
+    /* the other two layers still hold */
+  }
+  ipcRenderer.on('win:state', onWindowState)
 })
 
-function minimize() {
-  ipcSend('win:min')
-}
-function toggleMax() {
-  ipcSend('win:max')
-}
-function close() {
-  ipcSend('win:close')
-}
+onBeforeUnmount(() => {
+  ipcRenderer.off('win:state', onWindowState)
+})
 </script>
 
 <template>
-  <header
-    class="relative z-50 flex h-9 items-center justify-between border-b border-white/[0.04] pl-3"
-  >
-    <div class="app-drag flex h-full flex-1 items-center gap-2.5 text-fg-dim">
-      <svg
-        viewBox="0 0 1024 1024"
-        width="22"
-        height="22"
-        aria-hidden="true"
-        class="flex-shrink-0"
-      >
-        <g transform="translate(205, 302) scale(2.2007)">
-          <g transform="matrix(1,0,0,1,-2260.506854,-504.891609)">
-            <g transform="matrix(0.396442,0,0,0.396442,2059.243189,-133.417302)">
-              <path
-                d="M893.121,1850C893.121,1956.367 806.765,2042.723 700.398,2042.723C594.031,2042.723 507.675,1956.367 507.675,1850C507.675,1743.633 594.031,1657.277 700.398,1657.277C754.753,1657.277 803.883,1679.828 838.934,1716.077C824.402,1735.542 812.955,1757.442 805.321,1781.051C782.861,1746.961 744.238,1724.443 700.398,1724.443C631.101,1724.443 574.841,1780.703 574.841,1850C574.841,1919.297 631.101,1975.557 700.398,1975.557C769.695,1975.557 825.955,1919.297 825.955,1850C825.955,1743.633 912.311,1657.277 1018.678,1657.277C1125.045,1657.277 1211.401,1743.633 1211.401,1850C1211.401,1956.367 1125.045,2042.723 1018.678,2042.723C964.323,2042.723 915.193,2020.172 880.142,1983.923C894.675,1964.458 906.121,1942.558 913.755,1918.949C936.215,1953.039 974.838,1975.557 1018.678,1975.557C1087.975,1975.557 1144.235,1919.297 1144.235,1850C1144.235,1780.703 1087.975,1724.443 1018.678,1724.443C949.381,1724.443 893.121,1780.703 893.121,1850ZM825.955,1664.302L825.955,1610.095L893.121,1610.095L893.121,1665.224C881.281,1673.376 870.262,1682.636 860.213,1692.853C849.784,1682.248 838.309,1672.675 825.955,1664.302ZM893.121,2034.776L893.121,2089.905L825.955,2089.905L825.955,2035.698C838.309,2027.325 849.784,2017.752 860.213,2007.147C870.262,2017.364 881.281,2026.624 893.121,2034.776Z"
-                fill="var(--color-accent)"
-              />
-            </g>
-          </g>
-        </g>
-      </svg>
-      <span class="text-xs font-medium tracking-[0.2px]">OloPDF</span>
+  <header class="relative z-50 flex h-9 shrink-0 items-center border-b border-line bg-bg">
+    <div class="app-drag flex h-full min-w-0 flex-1 items-center gap-2 pl-3 text-xs">
+      <AppLogo :height="13" />
+      <span class="font-medium">OloPDF</span>
+      <template v-if="documentName">
+        <span class="h-3.5 w-px shrink-0 bg-line" aria-hidden="true" />
+        <span class="truncate text-fg-dim">{{ documentName }}</span>
+        <span v-if="isDirty" class="shrink-0 text-fg-mute">Not saved</span>
+      </template>
     </div>
 
-    <div class="no-drag flex">
-      <button
-        class="grid h-9 w-[46px] place-items-center text-fg-dim transition-colors hover:bg-white/10 hover:text-fg"
-        title="Minimize"
-        @click="minimize"
-      >
-        <svg viewBox="0 0 12 12" width="10" height="10">
-          <line x1="2" y1="6" x2="10" y2="6" stroke="currentColor" stroke-width="1.2" />
+    <div class="no-drag flex text-fg-dim">
+      <button type="button" class="win-btn" aria-label="Minimize" @click="ipcSend('win:min')">
+        <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+          <path d="M2 6h8" class="win-glyph" />
         </svg>
       </button>
-      <button
-        class="grid h-9 w-[46px] place-items-center text-fg-dim transition-colors hover:bg-white/10 hover:text-fg"
-        title="Maximize"
-        @click="toggleMax"
-      >
-        <svg viewBox="0 0 12 12" width="10" height="10">
-          <rect
-            x="2.5"
-            y="2.5"
-            width="7"
-            height="7"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.2"
-          />
+      <button type="button" class="win-btn" :aria-label="maximized ? 'Restore' : 'Maximize'" @click="ipcSend('win:max')">
+        <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+          <path v-if="maximized" d="M4.5 3.5v-1h5v5h-1M2.5 4.5h5v5h-5z" class="win-glyph" />
+          <path v-else d="M2.5 2.5h7v7h-7z" class="win-glyph" />
         </svg>
       </button>
-      <button
-        class="grid h-9 w-[46px] place-items-center text-fg-dim transition-colors hover:bg-[#e81123] hover:text-white"
-        title="Close"
-        @click="close"
-      >
-        <svg viewBox="0 0 12 12" width="10" height="10">
-          <line x1="3" y1="3" x2="9" y2="9" stroke="currentColor" stroke-width="1.2" />
-          <line x1="9" y1="3" x2="3" y2="9" stroke="currentColor" stroke-width="1.2" />
+      <button type="button" class="win-btn win-close" aria-label="Close" @click="ipcSend('win:close')">
+        <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+          <path d="M2.5 2.5l7 7M9.5 2.5l-7 7" class="win-glyph" />
         </svg>
       </button>
     </div>
   </header>
 </template>
+
+<style scoped>
+@reference '../../assets/main.css';
+
+.win-btn {
+  @apply grid h-9 w-[46px] place-items-center transition-colors duration-150 hover:bg-active hover:text-fg focus-visible:-outline-offset-2;
+}
+.win-close {
+  @apply hover:bg-danger hover:text-on-danger;
+}
+.win-glyph {
+  fill: none;
+  stroke: currentColor;
+}
+</style>

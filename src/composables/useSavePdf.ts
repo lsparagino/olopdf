@@ -5,14 +5,19 @@ import { usePdfStore, type Bookmark, type TextAnnotation } from '@/stores/pdf'
 import { hideLoading, showLoading } from '@/composables/useLoading'
 import { toast } from '@/composables/useToast'
 import { describeError } from '@/utils/errors'
-import { hexToRgb01, pickStandardFont } from '@/utils/pdf'
+import { hexToRgb01, normalizeRotation } from '@/utils/pdf'
+import { userSpaceText, type PageBox } from '@/utils/annotationGeometry'
+import { copyPagesInto } from '@/utils/pdfCopyPages'
+import { createFontPicker } from '@/utils/pdfFonts'
+import { markSaved } from '@/composables/useEditHistory'
+import { commitEditor } from '@/composables/useTextOverlay'
 import { fileExists, ipcInvoke, nodePath, writeFileBytes } from '@/utils/electron'
 import { loadPdfDocument } from '@/utils/pdfEncryption'
 
 const pdfLib = (window as unknown as { require: (m: string) => typeof import('pdf-lib') }).require(
   'pdf-lib',
 )
-const { PDFDocument, rgb, PDFName, PDFString, PDFArray, PDFNumber, degrees } = pdfLib
+const { PDFDocument, rgb, PDFName, PDFHexString, PDFArray, PDFNumber, degrees } = pdfLib
 
 interface SaveDialogResult {
   canceled: boolean
@@ -27,9 +32,13 @@ interface OutlineItem {
   level: number
 }
 
-export async function savePdf(): Promise<void> {
+// Resolves true only when a file was written, so "save, then close" knows
+// whether it may close.
+export async function savePdf(): Promise<boolean> {
   const pdf = usePdfStore()
-  if (!pdf.pdfBytes) return
+  if (!pdf.pdfBytes) return false
+  // Text still being typed belongs in the file.
+  commitEditor()
   try {
     const path = nodePath()
     const defaultPath = await suggestSavePath(pdf.filePath)
@@ -37,22 +46,13 @@ export async function savePdf(): Promise<void> {
       defaultPath,
       filters: [{ name: 'PDF', extensions: ['pdf'] }],
     })
-    if (r.canceled || !r.filePath) return
+    if (r.canceled || !r.filePath) return false
 
-    showLoading('Saving PDF...')
+    showLoading('Saving PDF…')
     const { doc: srcDoc } = await loadPdfDocument(pdf.pdfBytes)
     const newDoc = await PDFDocument.create()
 
-    type StandardFontName = ReturnType<typeof pickStandardFont>
-    type EmbeddedFont = Awaited<ReturnType<typeof newDoc.embedFont>>
-    const fontCache = new Map<StandardFontName, EmbeddedFont>()
-    async function getFont(name: StandardFontName): Promise<EmbeddedFont> {
-      const cached = fontCache.get(name)
-      if (cached) return cached
-      const f = await newDoc.embedFont(name)
-      fontCache.set(name, f)
-      return f
-    }
+    const pickFont = createFontPicker(newDoc)
 
     // pageOrder counts the pages pdf.js showed. In a damaged file pdf.js
     // renders placeholders for pages pdf-lib can't reach, and copying one of
@@ -62,24 +62,21 @@ export async function savePdf(): Promise<void> {
     if (dropped > 0) {
       toast(`${dropped} damaged ${dropped === 1 ? 'page' : 'pages'} couldn't be saved`, 'warn')
     }
-    const copied = await newDoc.copyPages(srcDoc, pageOrder)
+    const copied = copyPagesInto(newDoc, srcDoc, pageOrder, { keepDocumentInfo: true })
     const origToNewIdx = new Map<number, number>()
     copied.forEach((p, i) => {
-      newDoc.addPage(p)
       origToNewIdx.set(pageOrder[i], i)
-      const rot = pdf.rotationFor(pageOrder[i])
-      if (rot !== 0) p.setRotation(degrees(rot))
+      p.setRotation(degrees(pdf.rotationFor(pageOrder[i])))
     })
 
     for (const a of pdf.textAnnotations) {
       const newIdx = origToNewIdx.get(a.pageOriginalIdx ?? -1)
       if (newIdx === undefined) continue
-      await drawTextOnPage(newDoc.getPage(newIdx), a, getFont)
+      await drawTextOnPage(newDoc.getPage(newIdx), a, false, pickFont)
     }
     if (pdf.repeatTexts.length > 0) {
-      for (let pi = 0; pi < newDoc.getPageCount(); pi++) {
-        const page = newDoc.getPage(pi)
-        for (const a of pdf.repeatTexts) await drawTextOnPage(page, a, getFont)
+      for (const page of copied) {
+        for (const a of pdf.repeatTexts) await drawTextOnPage(page, a, true, pickFont)
       }
     }
     if (pdf.bookmarks.length > 0) {
@@ -107,21 +104,20 @@ export async function savePdf(): Promise<void> {
     const out = await newDoc.save()
     await writeFileBytes(r.filePath, out)
     hideLoading()
-    toast(`Saved to ${path.basename(r.filePath)}`, 'success')
+    markSaved()
+    toast(`Saved ${path.basename(r.filePath)}`, 'success')
+    return true
   } catch (err) {
     console.error(err)
     hideLoading()
     const msg = describeError(err)
-    toast(`Save failed: ${msg}`, 'error', { sticky: true })
+    toast(`Couldn't save the PDF: ${msg}`, 'error', { sticky: true })
+    return false
   }
 }
 
 type AnyPdfDoc = Awaited<ReturnType<typeof PDFDocument.create>>
 type AnyPdfPage = ReturnType<AnyPdfDoc['getPage']>
-type GetFont = (
-  name: ReturnType<typeof pickStandardFont>,
-) => Promise<Awaited<ReturnType<AnyPdfDoc['embedFont']>>>
-
 // Build a default save path that won't clobber an existing file. We never want
 // the dialog to pre-fill with the source path, and we don't want a second save
 // to silently overwrite the previous edited copy either — bump a counter until
@@ -140,36 +136,51 @@ async function suggestSavePath(sourcePath: string | null): Promise<string> {
   return candidate
 }
 
+// The area pdf.js displays: the crop box, limited to the sheet. Everything the
+// viewer stores is relative to its top-left corner.
+function visibleBox(page: AnyPdfPage): PageBox {
+  const media = page.getMediaBox()
+  const crop = page.getCropBox()
+  const x = Math.max(media.x, crop.x)
+  const y = Math.max(media.y, crop.y)
+  const width = Math.min(media.x + media.width, crop.x + crop.width) - x
+  const height = Math.min(media.y + media.height, crop.y + crop.height) - y
+  return width > 0 && height > 0 ? { x, y, width, height } : media
+}
+
 async function drawTextOnPage(
   page: AnyPdfPage,
   a: TextAnnotation,
-  getFont: GetFont,
+  isRepeat: boolean,
+  pickFont: ReturnType<typeof createFontPicker>,
 ): Promise<void> {
-  const fontName = pickStandardFont(a.font || 'helvetica', !!a.bold, !!a.italic)
-  const font = await getFont(fontName)
-  const { height } = page.getSize()
+  const family = a.font || 'helvetica'
+  const font = await pickFont(a.text, { font: family, bold: !!a.bold, italic: !!a.italic })
   const { r, g, b } = hexToRgb01(a.color)
-  const baselineY = height - a.y - a.size
-  page.drawText(a.text, {
-    x: a.x,
-    y: baselineY,
-    size: a.size,
-    font,
-    color: rgb(r, g, b),
-  })
-  if (a.underline) {
-    let textWidth: number
-    try {
-      textWidth = font.widthOfTextAtSize(a.text, a.size)
-    } catch {
-      textWidth = a.text.length * a.size * 0.5
-    }
-    const ulY = baselineY - Math.max(1, a.size * 0.08)
+  const color = rgb(r, g, b)
+  const { lines, angle } = userSpaceText(
+    a.text,
+    family,
+    a.size,
+    a,
+    isRepeat,
+    normalizeRotation(page.getRotation().angle),
+    visibleBox(page),
+  )
+  const rad = (angle * Math.PI) / 180
+  for (const line of lines) {
+    const text = line.text.replace(/\t/g, '    ')
+    if (!text) continue
+    page.drawText(text, { x: line.x, y: line.y, size: a.size, font, color, rotate: degrees(angle) })
+    if (!a.underline) continue
+    const drop = Math.max(1, a.size * 0.1)
+    const start = { x: line.x + Math.sin(rad) * drop, y: line.y - Math.cos(rad) * drop }
+    const width = font.widthOfTextAtSize(text, a.size)
     page.drawLine({
-      start: { x: a.x, y: ulY },
-      end: { x: a.x + textWidth, y: ulY },
+      start,
+      end: { x: start.x + Math.cos(rad) * width, y: start.y + Math.sin(rad) * width },
       thickness: Math.max(0.5, a.size * 0.06),
-      color: rgb(r, g, b),
+      color,
     })
   }
 }
@@ -210,13 +221,13 @@ function addOutline(pdfDoc: AnyPdfDoc, items: OutlineItem[]): void {
 
   function destFor(it: OutlineItem) {
     const page = pdfDoc.getPage(it.pageIndex)
-    const { height } = page.getSize()
+    const box = visibleBox(page)
     const dest = PDFArray.withContext(ctx)
     dest.push(page.ref)
     dest.push(PDFName.of('XYZ'))
     if (it.x !== undefined && it.y !== undefined) {
-      dest.push(PDFNumber.of(it.x))
-      dest.push(PDFNumber.of(height - it.y))
+      dest.push(PDFNumber.of(box.x + it.x))
+      dest.push(PDFNumber.of(box.y + box.height - it.y))
       dest.push(ctx.obj(null))
     } else {
       dest.push(ctx.obj(null))
@@ -228,7 +239,9 @@ function addOutline(pdfDoc: AnyPdfDoc, items: OutlineItem[]): void {
 
   items.forEach((it, i) => {
     const dict = ctx.obj({
-      Title: PDFString.of(it.title),
+      // Hex rather than a literal string: a literal breaks on an unbalanced
+      // bracket and can't hold anything outside Latin-1.
+      Title: PDFHexString.fromText(it.title),
       Parent: parentIdx[i] >= 0 ? itemRefs[parentIdx[i]] : outlinesRef,
       Dest: destFor(it),
     })

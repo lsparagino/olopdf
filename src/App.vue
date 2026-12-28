@@ -1,35 +1,23 @@
 <script setup lang="ts">
 import TitleBar from '@/components/layout/TitleBar.vue'
-import AppBackground from '@/components/layout/AppBackground.vue'
-import AppToast from '@/components/ui/AppToast.vue'
+import AppConfirm from '@/components/ui/AppConfirm.vue'
 import AppLoading from '@/components/ui/AppLoading.vue'
+import AppToast from '@/components/ui/AppToast.vue'
 import { useAppUpdates } from '@/composables/useAppUpdates'
+import { useUnsavedChangesGuard } from '@/composables/useUnsavedChanges'
 
 useAppUpdates()
+useUnsavedChangesGuard()
 </script>
 
 <template>
-  <AppBackground />
-  <TitleBar />
-  <main class="relative h-[calc(100vh-36px)] overflow-hidden">
-    <RouterView v-slot="{ Component }">
-      <Transition name="screen" mode="out-in">
-        <component :is="Component" />
-      </Transition>
-    </RouterView>
-  </main>
-  <AppToast />
-  <AppLoading />
+  <div class="flex h-full flex-col">
+    <TitleBar />
+    <main class="relative min-h-0 flex-1 overflow-hidden">
+      <RouterView />
+    </main>
+    <AppToast />
+    <AppLoading />
+    <AppConfirm />
+  </div>
 </template>
-
-<style>
-.screen-enter-active,
-.screen-leave-active {
-  transition: opacity 0.35s var(--ease-out-soft), transform 0.35s var(--ease-out-soft);
-}
-.screen-enter-from,
-.screen-leave-to {
-  opacity: 0;
-  transform: translateY(8px);
-}
-</style>

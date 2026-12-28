@@ -46,6 +46,9 @@ export interface ScrollAnchor {
   uiIdx: number
   fraction: number
   leftFraction: number
+  // At the very top the view stays there: holding its centre instead would slide
+  // the start of a just-opened document out of sight as it is fitted.
+  atTop: boolean
 }
 
 // Half of CANVAS_PADDING: the padding is expressed as a total (both sides) for
@@ -377,6 +380,7 @@ export function captureScrollAnchor(): ScrollAnchor | null {
     uiIdx: firstPageOfRow(rowIdx),
     fraction,
     leftFraction: Math.max(0, Math.min(1, leftFraction)),
+    atTop: wrap.scrollTop <= EDGE_PAD,
   }
 }
 
@@ -391,7 +395,7 @@ export function restoreScrollAnchor(anchor: ScrollAnchor | null): void {
   // have been re-paired into spreads or a page may have been deleted.
   const rowIdx = Math.min(rowIndexForPage(anchor.uiIdx), geoms.length - 1)
   const g = geoms[rowIdx]
-  wrap.scrollTop = Math.max(0, g.top + anchor.fraction * g.height - wrap.clientHeight / 2)
+  wrap.scrollTop = anchor.atTop ? 0 : Math.max(0, g.top + anchor.fraction * g.height - wrap.clientHeight / 2)
   wrap.scrollLeft = horizontalTarget(rowIdx, anchor.leftFraction)
   refreshRenderRange()
 }

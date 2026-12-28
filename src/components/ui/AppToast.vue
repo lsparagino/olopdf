@@ -1,7 +1,22 @@
 <script setup lang="ts">
-import { dismissToast, useToast } from '@/composables/useToast'
+import { CircleAlert, CircleCheck, Info, TriangleAlert, X } from '@lucide/vue'
+import type { Component } from 'vue'
+import { dismissToast, useToast, type ToastItem, type ToastKind } from '@/composables/useToast'
 
 const { toasts } = useToast()
+
+const ICONS: Record<ToastKind, Component> = {
+  '': Info,
+  success: CircleCheck,
+  warn: TriangleAlert,
+  error: CircleAlert,
+}
+const TONES: Record<ToastKind, string> = {
+  '': 'bg-surface text-fg',
+  success: 'bg-surface text-fg',
+  warn: 'bg-warn-soft text-warn-ink',
+  error: 'bg-danger-soft text-danger-ink',
+}
 
 // A leaving toast goes position:absolute so the rest can slide into its slot,
 // but in this bottom-anchored flex column an absolute child snaps to the
@@ -14,42 +29,54 @@ function pinLeavingToast(el: Element): void {
   toastEl.style.left = `${toastEl.offsetLeft}px`
   toastEl.style.width = `${toastEl.offsetWidth}px`
 }
+
+function onAction(t: ToastItem) {
+  dismissToast(t.id)
+  t.action?.run()
+}
 </script>
 
 <template>
-  <!-- bottom-20 keeps the stack clear of the editor's bottom toolbar. -->
+  <!-- bottom-14 keeps the stack clear of the status bars. -->
   <TransitionGroup
     tag="div"
     name="toast"
-    class="pointer-events-none fixed bottom-20 left-1/2 z-[100] flex w-[min(640px,calc(100%-48px))] -translate-x-1/2 flex-col items-center gap-2"
+    class="pointer-events-none fixed bottom-14 left-1/2 z-[100] flex w-[min(560px,calc(100%-48px))] -translate-x-1/2 flex-col items-center gap-2"
     @before-leave="pinLeavingToast"
   >
-    <!-- Only sticky toasts take clicks (for their dismiss button and text
-         selection); transient ones must not block what's underneath. -->
+    <!-- Only toasts with something to press take clicks; the rest must not block
+         what's underneath. -->
     <div
       v-for="t in toasts"
       :key="t.id"
-      class="glass flex max-w-full items-start gap-3 rounded-2xl px-5 py-3 text-sm shadow-lg"
-      :class="[
-        t.sticky ? 'pointer-events-auto' : 'pointer-events-none',
-        {
-          'border-rose-500/60 text-rose-200': t.kind === 'error',
-          'border-emerald-500/60 text-emerald-200': t.kind === 'success',
-          'border-amber-500/60 text-amber-200': t.kind === 'warn',
-        },
-      ]"
+      class="flex max-w-full items-start gap-2.5 rounded-card py-2.5 pr-3 pl-3 text-sm shadow-float"
+      :class="[TONES[t.kind], t.sticky || t.action ? 'pointer-events-auto' : 'pointer-events-none']"
       :role="t.kind === 'error' ? 'alert' : 'status'"
     >
-      <span class="min-w-0 select-text whitespace-pre-line break-words">{{ t.message }}</span>
+      <component
+        :is="ICONS[t.kind]"
+        :size="16"
+        class="mt-px shrink-0"
+        :class="{ 'text-success-ink': t.kind === 'success' }"
+        aria-hidden="true"
+      />
+      <span class="min-w-0 break-words whitespace-pre-line select-text">{{ t.message }}</span>
+      <button
+        v-if="t.action"
+        type="button"
+        class="shrink-0 rounded-[4px] px-1.5 font-semibold text-accent-ink underline-offset-2 hover:underline"
+        @click="onAction(t)"
+      >
+        {{ t.action.label }}
+      </button>
       <button
         v-if="t.sticky"
         type="button"
-        class="-mr-2 grid h-6 w-6 shrink-0 place-items-center rounded text-base leading-none opacity-70 transition-opacity hover:opacity-100"
+        class="-mr-1 grid size-5 shrink-0 place-items-center rounded-[4px] hover:bg-fg/10"
         aria-label="Dismiss"
-        title="Dismiss"
         @click="dismissToast(t.id)"
       >
-        <span aria-hidden="true">×</span>
+        <X :size="14" aria-hidden="true" />
       </button>
     </div>
   </TransitionGroup>
@@ -64,7 +91,7 @@ function pinLeavingToast(el: Element): void {
 .toast-enter-from,
 .toast-leave-to {
   opacity: 0;
-  transform: translateY(12px);
+  transform: translateY(8px);
 }
 .toast-leave-active {
   position: absolute;

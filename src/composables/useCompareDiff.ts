@@ -10,6 +10,9 @@ import { usePdfjs } from '@/composables/usePdfEngine'
 
 export type DiffKind = 'added' | 'removed' | 'changed' | 'same'
 
+// A text run's box ends at its baseline; this takes in the descenders.
+export const TEXT_BOX_STRETCH = 1.25
+
 export interface DiffBox {
   x: number
   y: number
@@ -67,6 +70,8 @@ export interface PageDiff {
   leftStatus: DiffKind
   rightStatus: DiffKind
   changed: boolean
+  // Text mode: whether either page had any text to compare at all.
+  hasText: boolean
 }
 
 interface PdfPageLike {
@@ -108,6 +113,7 @@ function emptyDiff(): PageDiff {
     leftStatus: 'same',
     rightStatus: 'same',
     changed: false,
+    hasText: false,
   }
 }
 
@@ -251,8 +257,8 @@ function lcsDiffHunks(L: TextItem[], R: TextItem[], Ln: string[], Rn: string[]):
       // surviving match that precedes this hunk in document order. Its bottom Y
       // is where the change "attaches" on each side — used downstream to position
       // the wedge collapse point and the insertion/deletion line.
-      const leftAnchorY = i > 0 ? L[i - 1].y + L[i - 1].h : 0
-      const rightAnchorY = j > 0 ? R[j - 1].y + R[j - 1].h : 0
+      const leftAnchorY = i > 0 ? L[i - 1].y + L[i - 1].h * TEXT_BOX_STRETCH : 0
+      const rightAnchorY = j > 0 ? R[j - 1].y + R[j - 1].h * TEXT_BOX_STRETCH : 0
       hunks.push({
         kind: hunkKind(cur),
         leftBoxes: cur.leftBoxes,
@@ -363,6 +369,7 @@ function assembleDiff(
     leftStatus: removedCount ? (hasRight ? 'changed' : 'removed') : 'same',
     rightStatus: addedCount ? (hasLeft ? 'changed' : 'added') : 'same',
     changed: removedCount + addedCount > 0,
+    hasText: true,
   }
 }
 
@@ -372,7 +379,10 @@ function wholePageDiff(
 ): PageDiff {
   if (!data) return emptyDiff()
   const kind: DiffKind = side === 'left' ? 'removed' : 'added'
-  const boxes = data.items.map((i) => itemBox(i, kind)).filter((b): b is DiffBox => !!b)
+  const texts = data.items.map((i) => itemBox(i, kind)).filter((b): b is DiffBox => !!b)
+  // A page that exists on one side only is a difference even when it's a scan or
+  // blank and has no text to point at.
+  const boxes: DiffBox[] = texts.length > 0 ? texts : [{ x: 0, y: 0, w: data.baseW, h: data.baseH, kind }]
   const hunks: Hunk[] = boxes.length
     ? [
         {
@@ -397,6 +407,7 @@ function wholePageDiff(
     leftStatus: side === 'left' ? 'removed' : 'added',
     rightStatus: side === 'right' ? 'added' : 'removed',
     changed: boxes.length > 0,
+    hasText: texts.length > 0,
   }
 }
 
@@ -420,7 +431,10 @@ export async function diffPageText(
       ? setDiffHunks(L, R, Ln, Rn)
       : lcsDiffHunks(L, R, Ln, Rn)
 
-  return assembleDiff(hunks, ld, rd, !!leftPage, !!rightPage)
+  return {
+    ...assembleDiff(hunks, ld, rd, !!leftPage, !!rightPage),
+    hasText: Ln.some(Boolean) || Rn.some(Boolean),
+  }
 }
 
 async function renderOffscreen(page: PdfPageLike, scale: number): Promise<HTMLCanvasElement> {
@@ -531,6 +545,7 @@ export async function diffPageVisual(
       leftStatus: 'added',
       rightStatus: 'added',
       changed: true,
+      hasText: false,
     }
   }
   if (!rc) {
@@ -550,6 +565,7 @@ export async function diffPageVisual(
       leftStatus: 'removed',
       rightStatus: 'removed',
       changed: true,
+      hasText: false,
     }
   }
 
@@ -603,6 +619,7 @@ export async function diffPageVisual(
     leftStatus: boxes.length ? 'changed' : 'same',
     rightStatus: boxes.length ? 'changed' : 'same',
     changed: boxes.length > 0,
+    hasText: false,
   }
 }
 
@@ -618,22 +635,4 @@ export function unionBox(boxes: DiffBox[]): { x: number; y: number; w: number; h
     if (b.y + b.h > y1) y1 = b.y + b.h
   }
   return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
-}
-
-export interface FlatHunk {
-  page: number
-  y: number
-  hunk: Hunk
-}
-
-export function flattenHunks(diffs: Array<PageDiff | null | undefined>): FlatHunk[] {
-  const out: FlatHunk[] = []
-  diffs.forEach((d, page) => {
-    if (!d || !d.hunks) return
-    for (const h of d.hunks) {
-      const primary = (h.leftBoxes && h.leftBoxes[0]) || (h.rightBoxes && h.rightBoxes[0])
-      out.push({ page, y: primary ? primary.y : 0, hunk: h })
-    }
-  })
-  return out
 }

@@ -1,221 +1,134 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { paintThumb } from '@/composables/useThumbnails'
+import { Trash2 } from '@lucide/vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { pageSize } from '@/composables/usePageMetrics'
+import { paintThumb, releaseThumb } from '@/composables/useThumbnails'
 import { usePdfStore } from '@/stores/pdf'
 
-interface Props {
+const props = defineProps<{
   uiIdx: number
   origIdx: number
   active: boolean
   targetWidth: number
   variant: 'sidebar' | 'grid'
-}
-
-const props = defineProps<Props>()
-
-const emit = defineEmits<{
-  click: []
-  dblclick: []
-  delete: []
-  dragstart: [e: DragEvent]
-  dragend: [e: DragEvent]
-  dragover: [e: DragEvent]
-  dragleave: [e: DragEvent]
-  drop: [e: DragEvent]
 }>()
 
-const canvasEl = ref<HTMLCanvasElement | null>(null)
+const emit = defineEmits<{ open: []; delete: []; move: [delta: 1 | -1] }>()
+
+// Starts painting a little before the thumbnail scrolls into view.
+const PRELOAD_MARGIN = '400px 0px'
+
 const pdf = usePdfStore()
-const rotation = computed(() => pdf.pageRotations[props.origIdx] ?? 0)
+const canvasEl = ref<HTMLCanvasElement | null>(null)
+const nearView = ref(false)
+let observer: IntersectionObserver | null = null
+
+const rotation = computed(() => pdf.rotationFor(props.origIdx))
+const size = computed(() => pageSize(props.origIdx, rotation.value))
+const landscape = computed(() => size.value.width > size.value.height)
 
 onMounted(() => {
-  if (canvasEl.value) void paintThumb(canvasEl.value, props.origIdx, props.targetWidth)
+  if (!canvasEl.value) return
+  observer = new IntersectionObserver(([entry]) => (nearView.value = entry.isIntersecting), {
+    root: canvasEl.value.closest('[data-thumb-scroller]'),
+    rootMargin: PRELOAD_MARGIN,
+  })
+  observer.observe(canvasEl.value)
+})
+onBeforeUnmount(() => observer?.disconnect())
+
+watch([nearView, rotation], () => {
+  const canvas = canvasEl.value
+  if (!canvas) return
+  if (nearView.value) paintThumb(canvas, props.origIdx, rotation.value, props.targetWidth)
+  else releaseThumb(canvas)
 })
 
-watch(rotation, () => {
-  if (canvasEl.value) void paintThumb(canvasEl.value, props.origIdx, props.targetWidth)
-})
-
-function onDelete(e: MouseEvent) {
+function onKeyDown(e: KeyboardEvent) {
+  const back = props.variant === 'grid' ? 'ArrowLeft' : 'ArrowUp'
+  const forward = props.variant === 'grid' ? 'ArrowRight' : 'ArrowDown'
+  if (e.key === 'Delete') emit('delete')
+  else if (e.altKey && e.key === back) emit('move', -1)
+  else if (e.altKey && e.key === forward) emit('move', 1)
+  else return
+  e.preventDefault()
   e.stopPropagation()
-  emit('delete')
 }
 </script>
 
 <template>
   <div
-    :class="[
-      variant === 'sidebar' ? 'page-thumb' : 'grid-item',
-      { active },
-    ]"
+    class="page-thumb group relative flex shrink-0 flex-col items-center gap-1 rounded-control p-1.5"
+    :class="[active ? 'bg-accent-soft' : 'hover:bg-hover', variant === 'grid' ? 'in-grid' : 'in-sidebar']"
     :data-ui-idx="uiIdx"
     draggable="true"
-    @click="emit('click')"
-    @dblclick="emit('dblclick')"
-    @dragstart="emit('dragstart', $event)"
-    @dragend="emit('dragend', $event)"
-    @dragover="emit('dragover', $event)"
-    @dragleave="emit('dragleave', $event)"
-    @drop="emit('drop', $event)"
   >
-    <canvas ref="canvasEl" />
-    <div :class="variant === 'sidebar' ? 'page-thumb-num' : 'grid-item-num'">
-      {{ uiIdx + 1 }}
-    </div>
     <button
       type="button"
-      :class="variant === 'sidebar' ? 'page-thumb-del' : 'grid-item-del'"
-      title="Delete page"
-      @click="onDelete"
+      class="flex w-full items-center justify-center rounded-[2px]"
+      :class="{ 'relative aspect-square': variant === 'grid' }"
+      :aria-label="`Page ${uiIdx + 1}`"
+      :aria-current="active ? 'page' : undefined"
+      :aria-keyshortcuts="variant === 'grid' ? 'Alt+ArrowLeft Alt+ArrowRight Delete' : 'Alt+ArrowUp Alt+ArrowDown Delete'"
+      @click="variant === 'sidebar' && emit('open')"
+      @dblclick="variant === 'grid' && emit('open')"
+      @keydown="onKeyDown"
+      @keydown.enter.prevent="emit('open')"
     >
-      ×
+      <canvas
+        ref="canvasEl"
+        class="block bg-paper shadow-page"
+        :class="variant === 'sidebar' ? 'h-auto w-full' : landscape ? 'absolute inset-0 m-auto w-full' : 'absolute inset-0 m-auto h-full'"
+        :style="{ aspectRatio: `${size.width} / ${size.height}` }"
+      />
+    </button>
+    <span class="text-xs tabular-nums" :class="active ? 'font-semibold text-accent-ink' : 'text-fg-dim'">
+      {{ uiIdx + 1 }}
+    </span>
+    <button
+      type="button"
+      class="absolute top-2.5 right-2.5 grid size-7 place-items-center rounded-control bg-surface text-fg-dim opacity-0 shadow-page transition-opacity duration-150 group-hover:opacity-100 hover:bg-danger hover:text-on-danger focus-visible:opacity-100"
+      :title="`Delete page ${uiIdx + 1}`"
+      :aria-label="`Delete page ${uiIdx + 1}`"
+      @click.stop="emit('delete')"
+    >
+      <Trash2 :size="14" aria-hidden="true" />
     </button>
   </div>
 </template>
 
 <style scoped>
-.page-thumb {
-  position: relative;
-  flex-shrink: 0;
-  width: 100%;
-  aspect-ratio: 1 / 1.414;
-  border-radius: 8px;
-  background: rgba(0, 0, 0, 0.25);
-  border: 2px solid transparent;
-  cursor: pointer;
-  overflow: hidden;
-  transition: transform 0.18s var(--ease-out-soft), border-color 0.18s var(--ease-out-soft),
-    box-shadow 0.18s var(--ease-out-soft);
-}
-.page-thumb canvas {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-.page-thumb:hover {
-  border-color: var(--color-glass-border-strong);
-  transform: translateY(-1px);
-  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.4);
-}
-.page-thumb.active {
-  border-color: var(--color-accent);
-  box-shadow: 0 0 0 3px rgba(167, 139, 250, 0.18);
-}
 .page-thumb.dragging {
   opacity: 0.4;
 }
-.page-thumb.drop-before {
-  box-shadow: -3px 0 0 0 var(--color-accent), 0 0 0 3px rgba(167, 139, 250, 0.18);
-}
-.page-thumb.drop-after {
-  box-shadow: 3px 0 0 0 var(--color-accent), 0 0 0 3px rgba(167, 139, 250, 0.18);
-}
-.page-thumb-num {
+/* The insertion line sits in the gap the page would drop into. */
+.page-thumb.drop-before::before,
+.page-thumb.drop-after::before {
+  content: '';
   position: absolute;
-  bottom: 6px;
-  left: 6px;
-  background: rgba(0, 0, 0, 0.7);
-  color: #fff;
-  font-size: 10px;
-  font-weight: 500;
-  padding: 2px 6px;
-  border-radius: 4px;
+  border-radius: 2px;
+  background: var(--color-accent);
 }
-.page-thumb-del {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  width: 22px;
-  height: 22px;
-  display: grid;
-  place-items: center;
-  background: rgba(0, 0, 0, 0.7);
-  color: #fff;
-  border-radius: 50%;
-  font-size: 14px;
-  line-height: 1;
-  opacity: 0;
-  transform: scale(0.8);
-  transition: opacity 0.15s var(--ease-out-soft), transform 0.15s var(--ease-out-soft),
-    background 0.15s var(--ease-out-soft);
+.in-sidebar.drop-before::before,
+.in-sidebar.drop-after::before {
+  inset-inline: 0;
+  height: 3px;
 }
-.page-thumb:hover .page-thumb-del {
-  opacity: 1;
-  transform: scale(1);
+.in-sidebar.drop-before::before {
+  top: -3px;
 }
-.page-thumb-del:hover {
-  background: #e81123;
+.in-sidebar.drop-after::before {
+  bottom: -3px;
 }
-
-.grid-item {
-  position: relative;
-  background: rgba(0, 0, 0, 0.3);
-  border: 2px solid transparent;
-  border-radius: 12px;
-  overflow: hidden;
-  cursor: grab;
-  transition: transform 0.18s var(--ease-out-soft), border-color 0.18s var(--ease-out-soft),
-    box-shadow 0.18s var(--ease-out-soft);
+.in-grid.drop-before::before,
+.in-grid.drop-after::before {
+  inset-block: 0;
+  width: 3px;
 }
-.grid-item canvas {
-  display: block;
-  width: 100%;
-  height: auto;
-  background: #fff;
+.in-grid.drop-before::before {
+  left: -8px;
 }
-.grid-item:hover {
-  border-color: var(--color-glass-border-strong);
-  transform: translateY(-3px);
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.4);
-}
-.grid-item.active {
-  border-color: var(--color-accent);
-  box-shadow: 0 0 0 3px rgba(167, 139, 250, 0.18);
-}
-.grid-item.dragging {
-  opacity: 0.4;
-  cursor: grabbing;
-}
-.grid-item.drop-before {
-  box-shadow: -4px 0 0 0 var(--color-accent), 0 0 0 3px rgba(167, 139, 250, 0.18);
-}
-.grid-item.drop-after {
-  box-shadow: 4px 0 0 0 var(--color-accent), 0 0 0 3px rgba(167, 139, 250, 0.18);
-}
-.grid-item-num {
-  position: absolute;
-  top: 8px;
-  left: 8px;
-  background: rgba(0, 0, 0, 0.8);
-  color: #fff;
-  font-size: 11px;
-  font-weight: 600;
-  padding: 3px 8px;
-  border-radius: 6px;
-}
-.grid-item-del {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  width: 24px;
-  height: 24px;
-  display: grid;
-  place-items: center;
-  background: rgba(0, 0, 0, 0.75);
-  color: #fff;
-  border-radius: 50%;
-  font-size: 14px;
-  line-height: 1;
-  opacity: 0;
-  transform: scale(0.85);
-  transition: opacity 0.15s var(--ease-out-soft), transform 0.15s var(--ease-out-soft),
-    background 0.15s var(--ease-out-soft);
-}
-.grid-item:hover .grid-item-del {
-  opacity: 1;
-  transform: scale(1);
-}
-.grid-item-del:hover {
-  background: #e81123;
+.in-grid.drop-after::before {
+  right: -8px;
 }
 </style>

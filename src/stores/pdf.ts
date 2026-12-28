@@ -5,8 +5,12 @@ import type { PageDiff } from '@/composables/useCompareDiff'
 
 export interface TextAnnotation {
   pageOriginalIdx?: number
+  // Position of the text's top-left corner. Page texts use unrotated page space;
+  // repeating texts use the page as displayed — see utils/annotationGeometry.ts.
   x: number
   y: number
+  // Page rotation the text was placed at. Absent on repeating texts.
+  rotation?: number
   text: string
   size: number
   color: string
@@ -63,17 +67,6 @@ export interface CompareState {
   zoom: number
 }
 
-export interface PendingTextPlacement {
-  text: string
-  size: number
-  color: string
-  font: FontFamily
-  bold: boolean
-  italic: boolean
-  underline: boolean
-  repeat: boolean
-}
-
 export interface CapturedSelection {
   text: string
   x: number
@@ -94,10 +87,14 @@ export type ViewMode = 'single' | 'double'
 export type FitMode = 'width' | 'page' | 'none'
 
 export interface PdfStoreState {
+  // Changes with every opened document; the editor screen is keyed on it.
+  documentId: number
   filePath: string | null
   pdfBytes: ArrayBuffer | null
   pdfjsDoc: PdfjsDocLike | null
   pageOrder: number[]
+  // Clockwise display rotation of every page, starting from the file's own
+  // /Rotate — so 0 means "upright in page space", not "as the file has it".
   pageRotations: Record<number, number>
   bookmarks: Bookmark[]
   textAnnotations: TextAnnotation[]
@@ -105,8 +102,8 @@ export interface PdfStoreState {
   currentPage: number
   zoom: number
   fitMode: FitMode
-  thumbCache: Map<number, string>
-  pendingTextPlacement: PendingTextPlacement | null
+  // The next click on a page places a new text there.
+  pendingTextPlacement: boolean
   capturedSelection: CapturedSelection | null
   gridMode: boolean
   interactionMode: InteractionMode
@@ -136,7 +133,6 @@ export const PDF_CONFIG = Object.freeze({
   PAGE_GAP_PX: 16,
   RENDER_OVERSCAN_ROWS: 2,
   TEXT_DRAG_THRESHOLD_PX: 2,
-  TOAST_DURATION_MS: 2400,
   COMPARE_VISUAL_RENDER_SCALE: 1.5,
   COMPARE_VISUAL_TILE: 16,
   COMPARE_VISUAL_THRESHOLD: 800,
@@ -161,6 +157,7 @@ function clamp(v: number, lo: number, hi: number): number {
 
 export const usePdfStore = defineStore('pdf', {
   state: (): PdfStoreState => ({
+    documentId: 0,
     filePath: null,
     pdfBytes: null,
     pdfjsDoc: null,
@@ -172,8 +169,7 @@ export const usePdfStore = defineStore('pdf', {
     currentPage: 0,
     zoom: 1.0,
     fitMode: 'width',
-    thumbCache: new Map(),
-    pendingTextPlacement: null,
+    pendingTextPlacement: false,
     capturedSelection: null,
     gridMode: false,
     interactionMode: 'select',
@@ -195,7 +191,9 @@ export const usePdfStore = defineStore('pdf', {
       filePath: string | null,
       doc: PdfjsDocLike,
       numPages: number,
+      rotations: number[] = [],
     ) {
+      this.documentId++
       this.pdfBytes = bytes
       this.filePath = filePath
       // markRaw: pdf.js's PDFDocumentProxy uses private class fields (#pagePromises).
@@ -204,17 +202,32 @@ export const usePdfStore = defineStore('pdf', {
       // pdf.js methods see their own `this`.
       this.pdfjsDoc = markRaw(doc)
       this.pageOrder = Array.from({ length: numPages }, (_, i) => i)
-      this.pageRotations = {}
+      this.pageRotations = Object.fromEntries(rotations.map((deg, i) => [i, deg]))
       this.bookmarks = []
       this.textAnnotations = []
       this.repeatTexts = []
       this.currentPage = 0
       this.zoom = 1.0
       this.fitMode = 'width'
-      this.thumbCache = markRaw(new Map())
       this.gridMode = false
-      this.pendingTextPlacement = null
+      this.pendingTextPlacement = false
       this.capturedSelection = null
+    },
+
+    // Puts back an earlier state of the edits (undo/redo), staying on the page the
+    // user is looking at if it still exists.
+    restoreEdits(state: {
+      pageOrder: number[]
+      pageRotations: Record<number, number>
+      bookmarks: Bookmark[]
+      textAnnotations: TextAnnotation[]
+      repeatTexts: TextAnnotation[]
+    }) {
+      const reading = this.pageOrder[this.currentPage]
+      Object.assign(this, state)
+      const stillThere = this.pageOrder.indexOf(reading)
+      this.currentPage =
+        stillThere >= 0 ? stillThere : Math.min(this.currentPage, this.pageOrder.length - 1)
     },
 
     setZoom(z: number) {
@@ -246,8 +259,7 @@ export const usePdfStore = defineStore('pdf', {
       this.textAnnotations = this.textAnnotations.filter((a) => a.pageOriginalIdx !== removedOrig)
       this.bookmarks = this.bookmarks.filter((b) => b.pageOriginalIdx !== removedOrig)
       this.normalizeBookmarkLevels()
-      delete this.pageRotations[removedOrig]
-      this.thumbCache.delete(removedOrig)
+      if (uiIdx < this.currentPage) this.currentPage--
       if (this.currentPage >= this.pageOrder.length) this.currentPage = this.pageOrder.length - 1
       return true
     },
@@ -258,10 +270,7 @@ export const usePdfStore = defineStore('pdf', {
       const current = this.pageRotations[origIdx] ?? 0
       const delta = dir === 'cw' ? 90 : -90
       const next = ((current + delta) % 360 + 360) % 360
-      if (next === 0) delete this.pageRotations[origIdx]
-      else this.pageRotations[origIdx] = next
-      // Thumb cache is keyed on origIdx with no rotation dimension; invalidate it.
-      this.thumbCache.delete(origIdx)
+      this.pageRotations[origIdx] = next
       return next
     },
 

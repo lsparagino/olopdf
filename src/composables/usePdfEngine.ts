@@ -7,13 +7,54 @@
 // resolves there). A path-based GlobalWorkerOptions.workerSrc breaks under asar — keep
 // the Blob URL trick.
 
+import type { PDFDocumentProxy } from 'pdfjs-dist'
+
 type PdfjsLib = typeof import('pdfjs-dist')
+
+interface CMapData {
+  cMapData: Uint8Array
+  compressionType: number
+}
+
+const CMAP_BINARY = 1
 
 let pdfjsLib: PdfjsLib | null = null
 let workerInitialized = false
+let packageDir: string | null = null
 
-function getElectronRequire(): (m: string) => unknown {
-  return (window as unknown as { require: (m: string) => unknown }).require
+function getElectronRequire(): NodeJS.Require {
+  return (window as unknown as { require: NodeJS.Require }).require
+}
+
+function pdfjsDir(): string {
+  if (!packageDir) {
+    const req = getElectronRequire()
+    const path = req('path') as typeof import('path')
+    packageDir = path.dirname(req.resolve('pdfjs-dist/package.json'))
+  }
+  return packageDir
+}
+
+async function readPackageFile(...parts: string[]): Promise<Uint8Array> {
+  const req = getElectronRequire()
+  const fs = req('fs') as typeof import('fs')
+  const path = req('path') as typeof import('path')
+  return new Uint8Array(await fs.promises.readFile(path.join(pdfjsDir(), ...parts)))
+}
+
+// pdf.js ships its CJK character maps and the 14 standard fonts as data files.
+// Its default readers fetch them over a URL, which doesn't work from an asar;
+// without them, pages using a predefined CMap render blank.
+class FsCMapReaderFactory {
+  async fetch({ name }: { name: string }): Promise<CMapData> {
+    return { cMapData: await readPackageFile('cmaps', `${name}.bcmap`), compressionType: CMAP_BINARY }
+  }
+}
+
+class FsStandardFontDataFactory {
+  fetch({ filename }: { filename: string }): Promise<Uint8Array> {
+    return readPackageFile('standard_fonts', filename)
+  }
 }
 
 function setupWorker(lib: PdfjsLib) {
@@ -22,7 +63,7 @@ function setupWorker(lib: PdfjsLib) {
   try {
     const req = getElectronRequire()
     const fs = req('fs') as typeof import('fs')
-    const workerPath = (req as NodeJS.Require).resolve('pdfjs-dist/legacy/build/pdf.worker.js')
+    const workerPath = req.resolve('pdfjs-dist/legacy/build/pdf.worker.js')
     const code = fs.readFileSync(workerPath, 'utf-8')
     const blob = new Blob([code], { type: 'application/javascript' })
     lib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(blob)
@@ -38,4 +79,30 @@ export function usePdfjs(): PdfjsLib {
     setupWorker(pdfjsLib)
   }
   return pdfjsLib
+}
+
+// The one way to open a document with pdf.js. Every caller must go through it:
+// `isEvalSupported: false` is a security boundary, not a tuning knob. With eval
+// allowed, pdf.js 3.x builds functions out of font data taken from the file
+// (CVE-2024-4367), and this renderer has Node integration — so opening a crafted
+// PDF would run its code with full access to the machine.
+export function openPdfjsDocument(bytes: ArrayBuffer): Promise<PDFDocumentProxy> {
+  return usePdfjs().getDocument({
+    // pdf.js transfers the buffer it's given; the caller keeps the original.
+    data: bytes.slice(0),
+    isEvalSupported: false,
+    useWorkerFetch: false,
+    CMapReaderFactory: FsCMapReaderFactory,
+    StandardFontDataFactory: FsStandardFontDataFactory,
+  }).promise
+}
+
+// Each open document holds a worker-side copy of the file. Nothing frees it
+// implicitly, so whoever replaces a document has to release the old one.
+export function releasePdfjsDocument(doc: unknown): void {
+  const destroy = (doc as { destroy?: () => Promise<void> } | null)?.destroy
+  if (typeof destroy !== 'function') return
+  destroy.call(doc).catch(() => {
+    /* already torn down */
+  })
 }

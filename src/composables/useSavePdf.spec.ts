@@ -74,4 +74,41 @@ describe('savePdf', () => {
       "2 damaged pages couldn't be saved",
     ])
   })
+
+  async function savedDocument() {
+    expect(await save.savePdf()).toBe(true)
+    return PDFDocument.load(electron.writeFileBytes.mock.calls[0][1] as Uint8Array)
+  }
+
+  async function openBlank(pages: number, rotate = 0) {
+    const doc = await PDFDocument.create()
+    for (let i = 0; i < pages; i++) doc.addPage([400, 600]).setRotation({ type: 'degrees', angle: rotate } as never)
+    const pdf = store.usePdfStore()
+    pdf.pdfBytes = (await doc.save()).buffer as ArrayBuffer
+    pdf.pageOrder = Array.from({ length: pages }, (_, i) => i)
+    return pdf
+  }
+
+  it('writes text outside Western European alphabets', async () => {
+    const pdf = await openBlank(1)
+    const style = { size: 14, color: '#000000', font: 'helvetica', bold: false, italic: false, underline: false } as const
+    pdf.textAnnotations = [{ pageOriginalIdx: 0, text: 'Łódź → Ελλάδα', x: 20, y: 20, ...style }]
+    expect((await savedDocument()).getPageCount()).toBe(1)
+  })
+
+  it('writes the rotation the editor shows, not on top of the one in the file', async () => {
+    const pdf = await openBlank(1, 90)
+    pdf.pageRotations = { 0: 180 }
+    expect((await savedDocument()).getPage(0).getRotation().angle).toBe(180)
+  })
+
+  it('keeps bookmark titles intact whatever they contain', async () => {
+    const { PDFDict, PDFHexString, PDFName } = nodeRequire('pdf-lib') as typeof import('pdf-lib')
+    const pdf = await openBlank(1)
+    const title = 'Allegato (1 “€” 日本'
+    pdf.bookmarks = [{ title, pageOriginalIdx: 0, level: 0 }]
+    const outlines = (await savedDocument()).catalog.lookup(PDFName.of('Outlines'), PDFDict)
+    const first = outlines.lookup(PDFName.of('First'), PDFDict)
+    expect(first.lookup(PDFName.of('Title'), PDFHexString).decodeText()).toBe(title)
+  })
 })

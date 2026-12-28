@@ -5,6 +5,7 @@ import { hideLoading, showLoading } from '@/composables/useLoading'
 import { toast } from '@/composables/useToast'
 import { ipcInvoke, nodePath, readFileAsArrayBuffer, writeFileBytes } from '@/utils/electron'
 import { describeError } from '@/utils/errors'
+import { copyPagesInto } from '@/utils/pdfCopyPages'
 import { loadPdfDocument } from '@/utils/pdfEncryption'
 
 const pdfLib = (window as unknown as { require: (m: string) => typeof import('pdf-lib') }).require(
@@ -148,8 +149,7 @@ async function checkMergeFile(file: MergeFile): Promise<void> {
     const pageCount = doc.getPageCount()
     if (pageCount === 0) throw new Error('no pages found')
     const scratch = await PDFDocument.create()
-    const pages = await scratch.copyPages(doc, doc.getPageIndices())
-    pages.forEach((p) => scratch.addPage(p))
+    copyPagesInto(scratch, doc, doc.getPageIndices())
     await scratch.save()
     Object.assign(file, { status: 'ready', pageCount, unlocked: decrypted, repaired })
   } catch (err) {
@@ -178,15 +178,14 @@ export async function performMerge(): Promise<void> {
       filters: [{ name: 'PDF', extensions: ['pdf'] }],
     })
     if (r.canceled || !r.filePath) return
-    showLoading('Merging PDFs...')
+    showLoading('Merging PDFs…')
     const out = await PDFDocument.create()
     for (const f of files) {
       current = f
       loaded = false
       const { doc } = await loadPdfDocument(f.bytes)
       loaded = true
-      const pages = await out.copyPages(doc, doc.getPageIndices())
-      pages.forEach((p) => out.addPage(p))
+      copyPagesInto(out, doc, doc.getPageIndices())
     }
     current = null
     const bytes = await out.save()

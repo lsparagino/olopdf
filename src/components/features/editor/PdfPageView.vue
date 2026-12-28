@@ -98,7 +98,7 @@ onMounted(sync)
 onBeforeUnmount(() => {
   if (repaintTimer) clearTimeout(repaintTimer)
   // Save the user's typing before the DOM the editor lives in goes away.
-  commitEditorForPage(props.uiIdx)
+  commitEditorForPage(props.origIdx)
   const els = pageElsFromStage(stageEl.value)
   if (els) releasePage(els)
 })
@@ -124,9 +124,8 @@ onBeforeUnmount(() => {
 .canvas-stage {
   position: relative;
   flex-shrink: 0;
-  background: #fff;
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
-  border-radius: 4px;
+  background: var(--color-paper);
+  box-shadow: var(--shadow-page);
   overflow: hidden;
 }
 .canvas-stage canvas {

@@ -19,7 +19,13 @@ const FS_CODES: Record<string, string> = {
 // caller can put in context (which step failed, on which file).
 export function describeError(err: unknown, unmapped?: (raw: string) => string): string {
   const raw = (err instanceof Error ? err.message : String(err)).replace(IPC_PREFIX, '').trim()
-  if (err instanceof Error && err.name === 'PdfPasswordError') return raw
+  const name = err instanceof Error ? err.name : ''
+  if (name === 'PdfPasswordError' || name === 'UnsupportedTextError') return raw
+  // pdf.js's own errors, raised when opening a file for viewing.
+  if (name === 'PasswordException') return "it's protected with a password, and OloPDF can't open those yet"
+  if (name === 'InvalidPDFException' || name === 'MissingPDFException') {
+    return "this isn't a PDF file, or it's too damaged to read"
+  }
 
   const code = /\b(E[A-Z]{3,})\b/.exec(raw)?.[1]
   if (code && FS_CODES[code]) return FS_CODES[code]

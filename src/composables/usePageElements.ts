@@ -39,8 +39,12 @@ export function pageElsAt(uiIdx: number): PageEls | null {
   )
 }
 
-export function allPageEls(): PageEls[] {
-  return collect('.canvas-stage')
+export function pageElsForOrig(origIdx: number): PageEls | null {
+  const wrap = useEditorRefs().canvasWrap.value
+  if (!wrap) return null
+  return pageElsFromStage(
+    wrap.querySelector<HTMLElement>(`.canvas-stage[data-orig-idx="${origIdx}"]`),
+  )
 }
 
 // Only the pages that currently hold a painted canvas. Every page of the

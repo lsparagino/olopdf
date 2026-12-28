@@ -1,7 +1,9 @@
 import { usePdfjs } from '@/composables/usePdfEngine'
 import { loadPage } from '@/composables/usePageMetrics'
 import { pageElsAt, type PageEls } from '@/composables/usePageElements'
+import { hasSelectedText, registerLayerText, replaceLayerContent } from '@/composables/useTextSelection'
 import { shouldScaleTextRun, textRunOrigin } from '@/utils/textLayer'
+import { makeRun, type SelectionRun } from '@/utils/textSelection'
 
 interface RenderTaskLike {
   promise: Promise<void>
@@ -223,10 +225,12 @@ export function releasePage(els: PageEls): void {
     st.task = null
   }
   st.canvasKey = null
-  st.textKey = null
   els.canvas.width = 0
   els.canvas.height = 0
-  els.textLayer.replaceChildren()
+  if (!hasSelectedText(els.textLayer)) {
+    st.textKey = null
+    els.textLayer.replaceChildren()
+  }
   els.textOverlay.replaceChildren()
   delete els.stage.dataset.rendered
 }
@@ -305,23 +309,25 @@ function horizontalScaleFor(
   return targetWidth / natural
 }
 
+// Returns where the run ended up, or null when there is nothing to select in it.
 function layoutRun(
   span: HTMLSpanElement,
+  index: number,
   item: TextItemLike,
   style: TextStyleLike | undefined,
   viewportTransform: number[],
   scale: number,
   util: PdfjsUtilLike['Util'],
-): void {
+): SelectionRun | null {
   if (!item.str) {
     span.style.display = 'none'
-    return
+    return null
   }
   const tx = util.transform(viewportTransform, item.transform)
   const fontHeight = Math.hypot(tx[2], tx[3])
   if (fontHeight <= 0) {
     span.style.display = 'none'
-    return
+    return null
   }
   const fontFamily = style?.fontFamily ?? 'sans-serif'
   let angle = Math.atan2(tx[1], tx[0])
@@ -338,12 +344,39 @@ function layoutRun(
   // rotate() first so scaleX() applies along the run's own baseline.
   const transforms: string[] = []
   if (angle !== 0) transforms.push(`rotate(${(angle * 180) / Math.PI}deg)`)
+  const target = (style?.vertical ? item.height : item.width) * scale
   if (shouldScaleTextRun(item)) {
-    const target = (style?.vertical ? item.height : item.width) * scale
     const factor = horizontalScaleFor(item.str, target, fontHeight, fontFamily)
     if (factor !== null) transforms.push(`scaleX(${factor})`)
   }
   if (transforms.length > 0) span.style.transform = transforms.join(' ')
+  if (!item.str.trim()) return null
+  return makeRun(index, item.str, origin.left, origin.top, target, fontHeight, angle)
+}
+
+// pdf.js reports the space between two words with the width of the space
+// character, not of the gap, which is wider in justified text. Stretched from one
+// word to the next, the highlight runs through instead of breaking at every word.
+function bridgeWordGaps(spans: HTMLSpanElement[], runs: SelectionRun[]): void {
+  for (let i = 1; i < runs.length; i++) {
+    const before = runs[i - 1]
+    const after = runs[i]
+    const gap = after.u0 - before.u1
+    if (after.index !== before.index + 2 || after.angle !== before.angle || gap <= 0) continue
+    const taller = after.v1 - after.v0 > before.v1 - before.v0 ? after : before
+    const height = taller.v1 - taller.v0
+    if (gap > height * 3 || after.v0 >= before.v1 || before.v0 >= after.v1) continue
+    const space = spans[before.index + 1]
+    const stretch = space.textContent === ' ' ? horizontalScaleFor(' ', gap, height, 'sans-serif') : null
+    if (stretch === null) continue
+    const cos = Math.cos(before.angle)
+    const sin = Math.sin(before.angle)
+    space.style.left = `${before.u1 * cos - taller.v0 * sin}px`
+    space.style.top = `${before.u1 * sin + taller.v0 * cos}px`
+    space.style.fontSize = `${height}px`
+    space.style.fontFamily = 'sans-serif'
+    space.style.transform = `rotate(${(before.angle * 180) / Math.PI}deg) scaleX(${stretch})`
+  }
 }
 
 async function renderTextLayer(
@@ -385,10 +418,14 @@ async function renderTextLayer(
   // builds its match offsets against the full items array; if the
   // renderer dropped some, applyHighlights would land on the wrong span
   // and visually highlight a neighboring cell.
+  const spans: HTMLSpanElement[] = []
+  const runs: SelectionRun[] = []
   for (const item of items) {
     const span = document.createElement('span')
     fragment.appendChild(span)
-    layoutRun(span, item, styles[item.fontName], viewport.transform, opts.scale, util)
+    const run = layoutRun(span, spans.length, item, styles[item.fontName], viewport.transform, opts.scale, util)
+    spans.push(span)
+    if (run) runs.push(run)
     // pdf.js flags the run that closes a visual line. The <br> sibling is what
     // makes a multi-line selection copy out as separate lines instead of one
     // glued run; it's positioned absolutely (see the .text-layer br rule) so it
@@ -400,11 +437,7 @@ async function renderTextLayer(
       fragment.appendChild(br)
     }
   }
-  // Sentinel used by the drag-selection clamp in EditorScreen.vue. Must be the
-  // last child of the text layer; its dynamic `top` positioning relies on it
-  // covering the area below the mousedown point.
-  const endOfContent = document.createElement('div')
-  endOfContent.className = 'end-of-content'
-  fragment.appendChild(endOfContent)
-  layer.replaceChildren(fragment)
+  bridgeWordGaps(spans, runs)
+  replaceLayerContent(layer, fragment, spans)
+  registerLayerText(layer, runs, spans)
 }

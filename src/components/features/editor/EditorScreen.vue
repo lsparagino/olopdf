@@ -26,6 +26,7 @@ import {
   isEditorActive,
   placePendingTextAt,
 } from '@/composables/useTextOverlay'
+import { startTextSelection } from '@/composables/useTextSelection'
 import { applyHighlights, closeSearch, openSearch, useTextSearch } from '@/composables/useTextSearch'
 import { confirmLeavingDocument } from '@/composables/useUnsavedChanges'
 import {
@@ -112,10 +113,8 @@ function onMouseDown(e: MouseEvent) {
     commitEditor()
     return
   }
-  // Select mode: never start panning — the browser handles text selection on spans,
-  // and clicks outside text are inert. Pan mode: always pan (when scrollable).
-  if (pdf.interactionMode === 'select') return
-  zoom.startPan(e)
+  if (pdf.interactionMode === 'pan') zoom.startPan(e)
+  else if (refs.canvasWrap.value) startTextSelection(e, refs.canvasWrap.value)
 }
 
 function onAddBookmark() {
@@ -257,67 +256,6 @@ function onPageRendered(e: Event) {
   applyHighlights()
 }
 
-// pdf.js TextLayerBuilder#bindMouse, distilled. On mousedown the `endOfContent`
-// sentinel is moved so its top edge sits at the press's Y position (as a
-// percentage of the layer height). The sentinel covers everything below the press
-// and has user-select: none, so once the cursor strays past the bottom of the
-// spans the browser can't extend the selection there — it freezes at the last
-// valid span. On mouseup we revert. Without this trick, dragging past the text
-// snaps the selection to the topmost or bottommost span on the page.
-//
-// Two deliberate departures from pdf.js: the press is caught on the canvas-wrap
-// rather than the layer, so a drag starting in the grey margin beside the page is
-// fenced too, and the release is caught on the document, because a text drag very
-// often ends outside the layer — pdf.js's layer-bound mouseup then never fires and
-// the sentinel stays active with a stale top, poisoning the *next* selection.
-//
-// With every page stacked in one container, only the page the press landed on is
-// fenced. Each page owns its sentinel and each sentinel is clipped to its own
-// page, so a drag that runs on into the next page still extends normally there.
-function layerUnderPress(e: MouseEvent): HTMLElement | null {
-  const target = e.target as Element | null
-  const direct = target?.closest<HTMLElement>('.text-layer')
-  if (direct) return direct
-  // Pressed in the grey margin: fence whichever page the pointer is level with.
-  const wrap = refs.canvasWrap.value
-  if (!wrap) return null
-  for (const stage of wrap.querySelectorAll<HTMLElement>('.canvas-stage[data-rendered="1"]')) {
-    const r = stage.getBoundingClientRect()
-    if (e.clientY >= r.top && e.clientY <= r.bottom) {
-      return stage.querySelector<HTMLElement>('.text-layer')
-    }
-  }
-  return null
-}
-
-function onSelectionFenceDown(e: MouseEvent) {
-  if (e.button !== 0 || pdf.gridMode) return
-  const layer = layerUnderPress(e)
-  if (!layer) return
-  const end = layer.querySelector<HTMLDivElement>('.end-of-content')
-  if (!end) return
-  const rect = layer.getBoundingClientRect()
-  // Anchor the fence at the cursor only when the press landed on a text run. A
-  // press on bare layer (the gaps between runs) or outside it altogether has no
-  // trustworthy anchor, so it falls back to `.active`'s top: 0 and fences the
-  // whole layer — the spans paint above the sentinel, so they stay selectable
-  // either way; only the empty space between them stops attracting the selection.
-  if (e.target !== layer && layer.contains(e.target as Node) && rect.height > 0) {
-    const r = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height))
-    end.style.top = `${(r * 100).toFixed(2)}%`
-  }
-  end.classList.add('active')
-}
-
-function onSelectionFenceUp() {
-  const wrap = refs.canvasWrap.value
-  if (!wrap) return
-  for (const end of wrap.querySelectorAll<HTMLDivElement>('.end-of-content')) {
-    end.style.top = ''
-    end.classList.remove('active')
-  }
-}
-
 // Row geometry changes for every reason that matters — zoom, page count, single
 // vs double view, a page measurement landing — so this is the single place that
 // keeps the render window honest.
@@ -337,8 +275,6 @@ onBeforeRouteLeave(async () => confirmLeavingDocument())
 onMounted(async () => {
   window.addEventListener('keydown', onKeyDown)
   window.addEventListener('pdf:page-rendered', onPageRendered)
-  refs.canvasWrap.value?.addEventListener('mousedown', onSelectionFenceDown)
-  document.addEventListener('mouseup', onSelectionFenceUp)
 
   // If the user landed on /editor without a loaded doc, bounce back to welcome.
   if (!pdf.pdfjsDoc) {
@@ -363,8 +299,6 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeyDown)
   window.removeEventListener('pdf:page-rendered', onPageRendered)
-  refs.canvasWrap.value?.removeEventListener('mousedown', onSelectionFenceDown)
-  document.removeEventListener('mouseup', onSelectionFenceUp)
   if (scrollRaf !== null) cancelAnimationFrame(scrollRaf)
   cancelTextPlacement()
   closeSearch()
@@ -547,6 +481,7 @@ body.text-dragging * {
   line-height: 1;
   pointer-events: auto;
   z-index: 2;
+  mix-blend-mode: multiply;
   cursor: var(--cursor-text);
   forced-color-adjust: none;
   user-select: text !important;
@@ -573,25 +508,6 @@ body.text-dragging * {
 .canvas-wrap.mode-pan {
   cursor: var(--cursor-grab);
 }
-/* pdf.js endOfContent technique. The sentinel sits below the spans (z-index: -1)
- * with user-select: none. On mousedown its top is set to the click's Y % so it
- * covers everything below the click; if the cursor strays past the bottom of the
- * spans during the drag, it lands on this sentinel and the browser can't extend
- * the selection — the selection freezes at the last valid span instead of
- * snapping all the way to the end of the page. */
-.text-layer .end-of-content {
-  display: block;
-  position: absolute;
-  inset: 100% 0 0;
-  z-index: -1;
-  cursor: var(--cursor-default);
-  user-select: none !important;
-  -webkit-user-select: none !important;
-}
-.text-layer .end-of-content.active {
-  top: 0;
-}
-
 .canvas-wrap.mode-pan .text-layer,
 .canvas-wrap.mode-pan .text-layer span,
 .canvas-wrap.mode-pan .text-layer br {
@@ -602,8 +518,12 @@ body.text-dragging * {
 }
 
 .text-layer ::selection {
-  background: var(--color-paper-selection);
+  background: var(--color-paper-marker);
   color: transparent;
+}
+/* All line breaks sit at the layer's left edge; painted, they'd form a dashed bar. */
+.text-layer br::selection {
+  background: transparent;
 }
 /* Find-in-document hits, painted by useTextSearch through CSS.highlights. */
 ::highlight(search-hit) {

@@ -127,6 +127,8 @@ onBeforeUnmount(() => {
   background: var(--color-paper);
   box-shadow: var(--shadow-page);
   overflow: hidden;
+  /* Keeps the text layer's blending to this page. */
+  isolation: isolate;
 }
 .canvas-stage canvas {
   display: block;

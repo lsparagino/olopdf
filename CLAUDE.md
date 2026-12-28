@@ -67,6 +67,7 @@ src/
     ├── annotationGeometry.ts # Where inserted text goes, shared by the preview and the saved file
     ├── pdfCopyPages.ts       # copyPagesInto: copies pages with working links/forms and no trace of deleted pages
     ├── pdfFonts.ts           # createFontPicker: standard font if it covers the text, else an embedded Windows font
+    ├── textSelection.ts      # Which character a point on the page means: blocks, lines, words
     ├── textSearch.ts         # Matching across the runs a PDF splits its text into
     ├── errors.ts             # describeError: turns fs/IPC/pdf-lib errors into something a user can act on
     ├── pdfEncryption.ts      # loadPdfDocument: the one entry point for reading a user's PDF (decrypt + repair)
@@ -157,15 +158,20 @@ The viewer does **not** call `pdfjsLib.renderTextLayer`. It iterates `page.getTe
 
 Search marks are painted with the CSS Custom Highlight API (`::highlight(search-hit)`), not by wrapping text in elements, so they can span runs and never disturb the layer.
 
+### Mouse selection is ours, not the browser's
+
+`useTextSelection` works out which character a pointer means and sets the selection itself; `utils/textSelection.ts` holds the geometry (runs → lines → blocks). Don't go back to native drag selection: the space between spans belongs to no text, so Chromium falls back to document order and the selection leaps across the page (measured: 28–43% of mouse steps selected the wrong text). The renderer registers each layer's runs through `registerLayerText` and must swap content with `replaceLayerContent`, which keeps a selection alive through a zoom. A page scrolled out of view keeps its text while it's part of the selection, or copying would skip it.
+
 ### Mousedown priority on the canvas wrapper
 
 A single handler enforces the order:
 
 1. `pdf.pendingTextPlacement` set → place text and return
-2. Target is inside the text-layer and is a `<span>` (not the layer itself) → return so the browser handles selection
-3. Otherwise → start pan, but only if there's actual scroll overflow
+2. A text is being edited → commit it and return
+3. Hand mode → start a pan
+4. Select mode → `startTextSelection`, from anywhere on or beside a page (scrollbars excepted)
 
-Placed-text elements have their own mousedown that calls `stopPropagation`, so they never reach this handler. Preserve this order if you add interactions; the design is "selection beats pan, drag beats both, placement beats everything."
+Placed-text elements have their own mousedown that calls `stopPropagation`, so they never reach this handler. Preserve this order if you add interactions; the design is "placement beats everything, dragging a placed text beats selecting and panning."
 
 ### Bookmarks (PDF outline)
 

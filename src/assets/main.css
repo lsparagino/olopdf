@@ -41,6 +41,10 @@
   --color-paper: #ffffff;
   --color-paper-accent: #5b45c9;
   --color-paper-selection: rgba(91, 69, 201, 0.32);
+  /* Practically opaque, so overlapping word boxes don't darken each other; the
+   * text layer multiplies it onto the page. Not fully: Chromium replaces an opaque
+   * selection colour with a see-through one of its own. */
+  --color-paper-marker: rgba(203, 195, 238, 0.996);
   --color-paper-hit: rgba(255, 205, 41, 0.5);
   --color-paper-hit-current: rgba(255, 128, 0, 0.62);
   --color-diff-added: #1f8a4c;
